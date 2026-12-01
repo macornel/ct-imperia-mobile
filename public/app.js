@@ -488,17 +488,30 @@
   }
 
   function openMineSlotSheet(campoId, courtName, hour, time, players, cancellable) {
+    const playersArr = String(players || '').split(',').map((p) => p.trim()).filter(Boolean);
     openSheet(`
       <div class="sheet-handle"></div>
       <span class="badge badge-clay">La tua prenotazione</span>
       <h3 style="margin:8px 0 4px; font-family:'Fraunces',serif; font-size:21px;">${escapeHtml(courtName)} · ${time}</h3>
       <div style="font-size:13.5px; color:var(--ink-muted); margin-bottom:14px;">${state.selectedDate.split('-').reverse().join('/')} · ${escapeHtml(players)}</div>
+      <button id="openCalFromSlotBtn" class="btn btn-primary" style="margin-bottom:10px;">+ Aggiungi a Calendario (Google / iCal / Outlook)</button>
       <div style="display:flex; gap:10px;">
         ${cancellable ? `<button id="doCancelBtn" class="btn btn-clay" style="background:var(--danger);">Annulla prenotazione</button>` : ''}
         <button id="closeMineBtn" class="btn btn-ghost" style="width:100%;">Chiudi</button>
       </div>
     `);
     $('closeMineBtn').onclick = closeSheet;
+    $('openCalFromSlotBtn').onclick = () => {
+      openCalendarSheet({
+        date: state.selectedDate,
+        time,
+        hour,
+        court: courtName,
+        gameType: playersArr.length >= 3 ? 'doppio' : 'singolo',
+        players: playersArr,
+        lights: false,
+      });
+    };
     if ($('doCancelBtn')) {
       $('doCancelBtn').onclick = async () => {
         $('doCancelBtn').disabled = true;
@@ -577,7 +590,10 @@
                   </div>
                 </div>
               </div>
-              ${b.cancellable ? `<button class="btn btn-danger-soft" data-cancel-booking="${b.date}|${b.hour}|${b.campoId}">Annulla</button>` : ''}
+              <div style="display:flex; flex-direction:column; gap:6px; align-items:flex-end; flex-shrink:0;">
+                ${!isPast ? `<button class="btn btn-ghost" style="padding:7px 10px; font-size:12px; border-radius:10px; color:var(--forest);" data-cal-booking="${escapeHtml(JSON.stringify({ date: b.date, time: b.time, hour: b.hour, court: b.court, gameType: b.gameType, players: b.players, lights: b.lights }))}">+ Calendario</button>` : ''}
+                ${b.cancellable ? `<button class="btn btn-danger-soft" data-cancel-booking="${b.date}|${b.hour}|${b.campoId}">Annulla</button>` : ''}
+              </div>
             </div>`;
         }).join('') : `<div style="text-align:center; padding:26px 10px; color:var(--ink-muted);">Nessuna prenotazione trovata.</div>`}
       </div>
@@ -762,8 +778,9 @@
       </div>
 
       <div class="card" style="margin-top:12px;">
-        <div class="section-title">
+        <div class="section-title" style="flex-wrap:wrap; gap:8px;">
           <span>Prenotazioni nel periodo (${filtered.length})</span>
+          ${filtered.some((b) => b.date >= today) ? `<button id="exportAllFutureIcsBtn" class="pill" style="background:var(--forest-light); color:var(--forest); border-color:transparent; font-size:12px; padding:5px 10px;">Esporta future (.ics)</button>` : ''}
         </div>
         ${filtered.length ? (state.reportPeriod === 'upcoming' || state.reportPeriod === 'future' ? filtered : filtered.slice().reverse()).slice(0, 30).map((b) => {
           const dt = parseIsoDate(b.date);
@@ -780,7 +797,10 @@
                   <div style="font-size:12.5px; color:var(--ink-muted); margin-top:2px;">${escapeHtml(b.players.join(', '))}</div>
                 </div>
               </div>
-              <span class="badge ${isPast ? 'badge-muted' : 'badge-free'} tabular">${fmtEuro(b.estimatedCost)}</span>
+              <div style="display:flex; flex-direction:column; gap:6px; align-items:flex-end; flex-shrink:0;">
+                <span class="badge ${isPast ? 'badge-muted' : 'badge-free'} tabular">${fmtEuro(b.estimatedCost)}</span>
+                ${!isPast ? `<button class="btn btn-ghost" style="padding:6px 10px; font-size:12px; border-radius:10px; color:var(--forest);" data-cal-booking="${escapeHtml(JSON.stringify({ date: b.date, time: b.time, hour: b.hour, court: b.court, gameType: b.gameType, players: b.players, lights: b.lights }))}">+ Calendario</button>` : ''}
+              </div>
             </div>`;
         }).join('') : `<div style="color:var(--ink-subtle); font-size:13px;">Nessuna prenotazione nel periodo selezionato.</div>`}
       </div>
@@ -833,6 +853,129 @@
     `;
   }
 
+  // ---------- CALENDAR EXPORT HELPERS (Google, iCal/Apple, Outlook) ----------
+  function buildCalendarData(b) {
+    const [hhStr, mmStr = '00'] = String(b.time || `${String(b.hour).padStart(2, '0')}:00`).split(':');
+    const startH = Number(hhStr);
+    const startM = mmStr.padStart(2, '0');
+    const endDt = parseIsoDate(b.date);
+    let endH = startH + 1;
+    if (endH >= 24) {
+      endH = 0;
+      endDt.setDate(endDt.getDate() + 1);
+    }
+    const endDateIso = `${endDt.getFullYear()}-${String(endDt.getMonth() + 1).padStart(2, '0')}-${String(endDt.getDate()).padStart(2, '0')}`;
+    const startCompact = `${b.date.replace(/-/g, '')}T${String(startH).padStart(2, '0')}${startM}00`;
+    const endCompact = `${endDateIso.replace(/-/g, '')}T${String(endH).padStart(2, '0')}${startM}00`;
+    const startIso = `${b.date}T${String(startH).padStart(2, '0')}:${startM}:00`;
+    const endIso = `${endDateIso}T${String(endH).padStart(2, '0')}:${startM}:00`;
+    const title = `Tennis CT Imperia · ${b.court}`;
+    const location = 'Circolo Tennis Imperia, Via San Lazzaro 70, 18100 Imperia';
+    const playersStr = (b.players || []).join(', ');
+    const details = `Partita ${b.gameType === 'doppio' ? 'Doppio' : 'Singolo'}\nGiocatori: ${playersStr}\nCampo: ${b.court}${b.lights ? '\nSupplemento luci attivo' : ''}`;
+
+    const googleUrl = `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(title)}&dates=${startCompact}/${endCompact}&ctz=Europe/Rome&details=${encodeURIComponent(details)}&location=${encodeURIComponent(location)}`;
+    const outlookLiveUrl = `https://outlook.live.com/calendar/0/deeplink/compose?path=%2Fcalendar%2Faction%2Fcompose&rru=addevent&subject=${encodeURIComponent(title)}&startdt=${encodeURIComponent(startIso)}&enddt=${encodeURIComponent(endIso)}&body=${encodeURIComponent(details)}&location=${encodeURIComponent(location)}`;
+    const outlookOfficeUrl = `https://outlook.office.com/calendar/0/deeplink/compose?path=%2Fcalendar%2Faction%2Fcompose&rru=addevent&subject=${encodeURIComponent(title)}&startdt=${encodeURIComponent(startIso)}&enddt=${encodeURIComponent(endIso)}&body=${encodeURIComponent(details)}&location=${encodeURIComponent(location)}`;
+
+    return { title, location, details, startCompact, endCompact, startIso, endIso, googleUrl, outlookLiveUrl, outlookOfficeUrl };
+  }
+
+  function icsEscape(str) {
+    return String(str || '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
+  }
+
+  function downloadIcsFile(bookingsList, filename) {
+    const nowStamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
+    const events = bookingsList.map((b, idx) => {
+      const c = buildCalendarData(b);
+      return [
+        'BEGIN:VEVENT',
+        `UID:ctimperia-${b.date.replace(/-/g, '')}-${b.hour}-${idx}@ctimperia.it`,
+        `DTSTAMP:${nowStamp}`,
+        `DTSTART;TZID=Europe/Rome:${c.startCompact}`,
+        `DTEND;TZID=Europe/Rome:${c.endCompact}`,
+        `SUMMARY:${icsEscape(c.title)}`,
+        `DESCRIPTION:${icsEscape(c.details)}`,
+        `LOCATION:${icsEscape(c.location)}`,
+        'BEGIN:VALARM',
+        'TRIGGER:-PT30M',
+        'ACTION:DISPLAY',
+        `DESCRIPTION:Promemoria ${icsEscape(c.title)}`,
+        'END:VALARM',
+        'END:VEVENT',
+      ].join('\r\n');
+    });
+
+    const ics = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//CT Imperia Mobile//Prenotazioni//IT',
+      'CALSCALE:GREGORIAN',
+      'METHOD:PUBLISH',
+      'X-WR-CALNAME:CT Imperia Prenotazioni',
+      'X-WR-TIMEZONE:Europe/Rome',
+      ...events,
+      'END:VCALENDAR',
+    ].join('\r\n');
+
+    const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename || 'ct-imperia-prenotazione.ics';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast('File calendario (.ics) pronto per iCal / Apple / Outlook');
+  }
+
+  function openCalendarSheet(b) {
+    const c = buildCalendarData(b);
+    const dt = parseIsoDate(b.date);
+    const dateNice = `${DAYS_SHORT[dt.getDay()]} ${dt.getDate()} ${MONTHS_IT[dt.getMonth()]} ${dt.getFullYear()}`;
+    openSheet(`
+      <div class="sheet-handle"></div>
+      <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:14px;">
+        <div>
+          <span class="badge badge-free">Aggiungi a calendario</span>
+          <h3 style="margin:6px 0 2px; font-family:'Fraunces',serif; font-size:20px;">${escapeHtml(b.court)} · ${escapeHtml(b.time)}</h3>
+          <div style="font-size:13px; color:var(--ink-muted);">${dateNice} · ${escapeHtml((b.players || []).join(', '))}</div>
+        </div>
+        <button id="closeCalSheetBtn" class="btn btn-ghost" style="padding:7px 11px; border-radius:10px; font-size:13px;">Chiudi</button>
+      </div>
+
+      <div style="display:grid; gap:10px;">
+        <a href="${c.googleUrl}" target="_blank" rel="noopener" class="btn btn-primary" style="text-decoration:none; justify-content:flex-start; padding:13px 16px;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <span>Google Calendar</span>
+        </a>
+
+        <button id="dlSingleIcsBtn" type="button" class="btn btn-clay" style="justify-content:flex-start; padding:13px 16px;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>Apple Calendar / iCal (.ics)</span>
+        </button>
+
+        <a href="${c.outlookLiveUrl}" target="_blank" rel="noopener" class="btn btn-ghost" style="text-decoration:none; justify-content:flex-start; padding:13px 16px;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="5" width="18" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg>
+          <span>Outlook.com / Hotmail</span>
+        </a>
+
+        <a href="${c.outlookOfficeUrl}" target="_blank" rel="noopener" class="btn btn-ghost" style="text-decoration:none; justify-content:flex-start; padding:13px 16px;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><rect x="3" y="5" width="18" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg>
+          <span>Outlook 365 (Microsoft lavoro)</span>
+        </a>
+      </div>
+      <p style="font-size:12px; color:var(--ink-subtle); margin:12px 0 0; text-align:center;">
+        Su iPhone il file <strong>.ics</strong> apre direttamente Apple Calendar con promemoria 30 min prima.
+      </p>
+    `);
+    $('closeCalSheetBtn').onclick = closeSheet;
+    $('dlSingleIcsBtn').onclick = () => {
+      downloadIcsFile([b], `ct-imperia-${b.date}-${String(b.hour).padStart(2, '0')}h.ics`);
+      closeSheet();
+    };
+  }
+
   function exportCsv() {
     const header = ['Data', 'Ora', 'Campo', 'Tipo', 'Giocatori', 'Luci', 'CostoStimatoEUR'];
     const rows = state.bookings.map((b) => [b.date, b.time, b.court, b.gameType, `"${b.players.join(', ')}"`, b.lights ? 'Si' : 'No', b.estimatedCost.toFixed(2)]);
@@ -871,6 +1014,19 @@
     mc.querySelectorAll('[data-mine-yr]').forEach((el) => { el.onclick = () => { state.mineYearFilter = el.dataset.mineYr; render(); }; });
     if ($('mineSearchInput')) $('mineSearchInput').oninput = (e) => { state.mineSearch = e.target.value; render(); };
     if ($('refreshMineBtn')) $('refreshMineBtn').onclick = () => loadReports(state.profile?.name);
+    mc.querySelectorAll('[data-cal-booking]').forEach((el) => {
+      el.onclick = () => {
+        try { openCalendarSheet(JSON.parse(el.dataset.calBooking)); } catch (_) {}
+      };
+    });
+    if ($('exportAllFutureIcsBtn')) {
+      $('exportAllFutureIcsBtn').onclick = () => {
+        const today = state.profile?.serverDate || new Date().toISOString().slice(0, 10);
+        const fut = state.bookings.filter((b) => b.date >= today);
+        if (!fut.length) return showToast('Nessuna prenotazione futura da esportare');
+        downloadIcsFile(fut, `ct-imperia-prossime-${today}.ics`);
+      };
+    }
     mc.querySelectorAll('[data-cancel-booking]').forEach((el) => {
       el.onclick = async () => {
         const [date, hour, campoId] = el.dataset.cancelBooking.split('|');
