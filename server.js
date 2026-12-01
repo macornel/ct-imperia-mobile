@@ -260,7 +260,7 @@ function enumerateMonthRange(fromYm, toYm) {
 }
 
 async function fetchDayWithCache(session, isoDate, { forceRefresh = false, workerCookie = null } = {}) {
-  const today = session.profile.serverDate || new Date().toISOString().slice(0, 10);
+  const today = session.todayDate || new Date().toISOString().slice(0, 10);
   const isPast = isoDate < today;
   const cacheFile = getSharedCacheFile(isoDate);
 
@@ -277,7 +277,12 @@ async function fetchDayWithCache(session, isoDate, { forceRefresh = false, worke
   const parsed = parseDayHtml(res.body, isoDate);
   const profile = parseProfile(res.body, session.username);
   if (profile.authenticated) {
-    session.profile = profile;
+    // IMPORTANT: prenota.php?start=YYYYMMDD echoes the requested date, NOT today.
+    // Never overwrite session.todayDate / serverDate!
+    session.profile = {
+      ...profile,
+      serverDate: session.todayDate,
+    };
   }
 
   if (isPast) {
@@ -319,6 +324,7 @@ async function handleApi(req, res, parsedUrl) {
         username,
         password,
         phpSession: login.cookie,
+        todayDate: login.profile.serverDate,
         profile: login.profile,
         members: null,
       };
@@ -484,7 +490,8 @@ async function handleApi(req, res, parsedUrl) {
 
   // Multi-month & multi-member report endpoint (supports 2025-01 -> 2027-01 and any socio!)
   if (req.method === 'GET' && parsedUrl.pathname === '/api/reports') {
-    const serverYm = (session.profile.serverDate || '2026-12-01').slice(0, 7);
+    const today = session.todayDate || new Date().toISOString().slice(0, 10);
+    const serverYm = today.slice(0, 7);
     const fromYm = parsedUrl.searchParams.get('from') || '2025-01';
     const toYm = parsedUrl.searchParams.get('to') || '2027-01';
     const selectedPlayer = parsedUrl.searchParams.get('player') || session.profile.name;
@@ -494,7 +501,6 @@ async function handleApi(req, res, parsedUrl) {
     }
 
     try {
-      const today = session.profile.serverDate;
       const uncached = dates.filter((d) => !(d < today && fs.existsSync(getSharedCacheFile(d))));
       const workerCookies = [session.phpSession];
       if (uncached.length > 12) {

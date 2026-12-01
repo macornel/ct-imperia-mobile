@@ -594,7 +594,8 @@
       return `<div class="card" style="text-align:center; padding:36px 16px; color:var(--ink-muted);">Caricamento report per <strong>${escapeHtml(state.reportPlayer)}</strong> (2025–2027)...</div>`;
     }
 
-    const currentYm = (state.profile?.serverDate || '2026-12-01').slice(0, 7);
+    const today = state.profile?.serverDate || new Date().toISOString().slice(0, 10);
+    const currentYm = today.slice(0, 7);
     const allMonths = Object.keys(state.monthlyClub).sort();
     const chartMonths = state.reportChartYear === 'all'
       ? allMonths
@@ -613,13 +614,15 @@
     const filtered = state.bookings.filter((b) => {
       const ym = b.date.slice(0, 7);
       if (state.reportPeriod === 'all') return true;
+      if (state.reportPeriod === 'upcoming') return b.date >= today;
       if (state.reportPeriod === '2025') return ym.startsWith('2025');
       if (state.reportPeriod === '2026') return ym.startsWith('2026');
-      if (state.reportPeriod === 'past') return ym < currentYm;
+      if (state.reportPeriod === 'past') return b.date < today;
       if (state.reportPeriod === 'future') return ym >= currentYm;
       return ym === state.reportPeriod;
     });
 
+    const upcomingCount = state.bookings.filter((b) => b.date >= today).length;
     const totalHours = filtered.length;
     const totalSpend = filtered.reduce((s, b) => s + b.estimatedCost, 0);
     const courtCounts = {};
@@ -659,10 +662,11 @@
 
       <!-- PERIOD FILTERS -->
       <div class="filter-row">
-        <button class="pill ${state.reportPeriod === 'all' ? 'active' : ''}" data-rep-p="all">2025 + 2026 + Gen '27</button>
-        <button class="pill ${state.reportPeriod === '2025' ? 'active' : ''}" data-rep-p="2025">Tutto il 2025</button>
+        <button class="pill ${state.reportPeriod === 'upcoming' ? 'active' : ''}" data-rep-p="upcoming">Prossime (${upcomingCount})</button>
+        <button class="pill ${state.reportPeriod === 'future' ? 'active' : ''}" data-rep-p="future">Mese corr. & succ.</button>
+        <button class="pill ${state.reportPeriod === 'all' ? 'active' : ''}" data-rep-p="all">Tutte (2025–2027)</button>
         <button class="pill ${state.reportPeriod === '2026' ? 'active' : ''}" data-rep-p="2026">Tutto il 2026</button>
-        <button class="pill ${state.reportPeriod === 'future' ? 'active' : ''}" data-rep-p="future">Dic '26 & Gen '27</button>
+        <button class="pill ${state.reportPeriod === '2025' ? 'active' : ''}" data-rep-p="2025">Tutto il 2025</button>
         <button id="exportCsvBtn" class="pill" style="background:var(--forest-light); color:var(--forest); border-color:transparent;">Esporta CSV</button>
       </div>
 
@@ -755,6 +759,30 @@
             }).join('')}
           `).join('')}
         </div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="section-title">
+          <span>Prenotazioni nel periodo (${filtered.length})</span>
+        </div>
+        ${filtered.length ? (state.reportPeriod === 'upcoming' || state.reportPeriod === 'future' ? filtered : filtered.slice().reverse()).slice(0, 30).map((b) => {
+          const dt = parseIsoDate(b.date);
+          const isPast = b.date < today;
+          return `
+            <div class="booking-item">
+              <div style="display:flex; gap:12px; min-width:0;">
+                <div class="booking-date-box ${isPast ? 'past' : ''}">
+                  <div class="d tabular">${dt.getDate()}</div>
+                  <div class="m">${MONTHS_SHORT[dt.getMonth()]} '${String(dt.getFullYear()).slice(2)}</div>
+                </div>
+                <div style="min-width:0;">
+                  <div style="font-weight:800; font-size:14.5px;">${escapeHtml(b.court)} · <span class="tabular">${b.time}</span></div>
+                  <div style="font-size:12.5px; color:var(--ink-muted); margin-top:2px;">${escapeHtml(b.players.join(', '))}</div>
+                </div>
+              </div>
+              <span class="badge ${isPast ? 'badge-muted' : 'badge-free'} tabular">${fmtEuro(b.estimatedCost)}</span>
+            </div>`;
+        }).join('') : `<div style="color:var(--ink-subtle); font-size:13px;">Nessuna prenotazione nel periodo selezionato.</div>`}
       </div>
     `;
   }
