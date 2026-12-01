@@ -1,0 +1,18 @@
+{
+  "name": "CT Imperia · Prenotazioni",
+  "short_name": "CT Imperia",
+  "description": "Portale mobile di prenotazione campi e report mensili del Circolo Tennis Imperia",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF8F5",
+  "theme_color": "#1C4D3E",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

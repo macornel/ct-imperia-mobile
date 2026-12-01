@@ -1,0 +1,601 @@
+const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { URL } = require('url');
+
+const PORT = process.env.PORT || 3000;
+const BASE_HOST = 'www.ctimperia.it';
+const CACHE_DIR = path.join(__dirname, '.cache');
+if (!fs.existsSync(CACHE_DIR)) fs.mkdirSync(CACHE_DIR, { recursive: true });
+
+// Force IPv4 DNS resolution (prevents IPv6 timeouts on dual-stack hosts)
+const ipv4Agent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 10,
+  family: 4,
+  autoSelectFamily: false,
+});
+
+// In-memory session store: token -> { username, password, phpSession, profile, members }
+const sessions = new Map();
+
+function httpsRequest(method, reqPath, { headers = {}, body = null, cookie = '' } = {}) {
+  return new Promise((resolve, reject) => {
+    const reqHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Mobile; CTImperiaMobile/2.0)',
+      ...headers,
+    };
+    if (cookie) reqHeaders.Cookie = cookie;
+    if (body) reqHeaders['Content-Length'] = Buffer.byteLength(body);
+
+    const req = https.request(
+      {
+        hostname: BASE_HOST,
+        port: 443,
+        path: reqPath,
+        method,
+        headers: reqHeaders,
+        agent: ipv4Agent,
+        family: 4,
+        timeout: 18000,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const setCookies = res.headers['set-cookie'] || [];
+          const phpCookie = setCookies
+            .map((c) => c.split(';')[0])
+            .find((c) => c.startsWith('PHPSESSID='));
+          resolve({
+            status: res.statusCode,
+            headers: res.headers,
+            cookie: phpCookie || cookie,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('Upstream request timeout')));
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+async function loginToPortal(username, password) {
+  const form = new URLSearchParams({
+    login: username,
+    password: password,
+    accesso_soci_submit: 'Accedi',
+  }).toString();
+
+  const res = await httpsRequest('POST', '/prenota/serverside/login.php', {
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form,
+  });
+
+  const cookie = res.cookie;
+  const location = res.headers.location || '';
+  if (!cookie || !location.includes('prenota.php')) {
+    return { ok: false, error: 'Credenziali non valide o sessione rifiutata dal portale.' };
+  }
+
+  const panel = await httpsRequest('GET', '/gestione/prenota.php', { cookie });
+  const profile = parseProfile(panel.body, username);
+  if (!profile.authenticated) {
+    return { ok: false, error: 'Autenticazione non completata su ctimperia.it.' };
+  }
+
+  return { ok: true, cookie, profile, initialHtml: panel.body };
+}
+
+function parseProfile(html, username) {
+  const mUser = html.match(/Utente:\s*([^<\-]+)/i);
+  const mCred = html.match(/Crediti disponibili:\s*&euro;\s*([0-9.,]+)/i);
+  const mAtt = html.match(/Prenotazioni attive:\s*(\d+)/i);
+  const mDate = html.match(/Utente:[^<]+-\s*[A-Za-z]+,\s*(\d{2})\/(\d{2})\/(\d{4})/i);
+  const authenticated = Boolean(mUser && html.includes('colonnacampo'));
+  return {
+    authenticated,
+    username,
+    name: mUser ? mUser[1].trim() : username,
+    credits: mCred ? parseFloat(mCred[1].replace(',', '.')) : 0,
+    activeBookings: mAtt ? parseInt(mAtt[1], 10) : 0,
+    serverDate: mDate ? `${mDate[3]}-${mDate[2]}-${mDate[1]}` : new Date().toISOString().slice(0, 10),
+  };
+}
+
+function stripTags(str) {
+  return str.replace(/<[^>]+>/g, '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function estimateLightStart(month) {
+  if ([1, 2, 10, 11, 12].includes(month)) return 17;
+  if ([3, 4, 9].includes(month)) return 19;
+  return 20;
+}
+
+function parseDayHtml(html, isoDate) {
+  const cols = html.split('<div class="colonnacampo">').slice(1);
+  const courts = [];
+  const clubStats = { booked: 0, free: 0, scuola: 0, total: 0 };
+
+  cols.forEach((col, idx) => {
+    const mName = col.match(/<div class="nomecampo">(.*?)<\/div>/);
+    if (!mName) return;
+    const courtName = stripTags(mName[1]);
+    const slots = [];
+    const slotRegex =
+      /<div onClick="([^"]+)" class="([^"]+)"[^>]*>\s*<p><strong>(.*?)<\/strong><\/p>\s*<p class="nomepersona">([\s\S]*?)<\/p>/g;
+    let m;
+    while ((m = slotRegex.exec(col)) !== null) {
+      const [, onclick, , hourStr, personRaw] = m;
+      const hm = hourStr.match(/H\.\s*(\d+)\.(\d+)/);
+      const hour = hm ? parseInt(hm[1], 10) : 0;
+      const minute = hm ? hm[2] : '00';
+      const person = stripTags(personRaw);
+      const onclickL = onclick.toLowerCase();
+      const isFree = person.toLowerCase() === 'libero';
+      const isScuola = person.toLowerCase().includes('scuola tennis') || onclickL.includes('nonprenotabile');
+
+      let status = 'occupied';
+      if (onclickL.includes('prenota(')) {
+        status = 'free';
+        clubStats.free++;
+      } else if (onclickL.includes('avvdata(') && isFree) {
+        status = 'past_free';
+      } else if (isScuola) {
+        status = 'school';
+        clubStats.scuola++;
+      } else {
+        status = 'occupied';
+        clubStats.booked++;
+      }
+      clubStats.total++;
+
+      const cidMatch = onclick.match(/(?:Prenota|Annulla)\((\d+),/);
+      const campoId = cidMatch ? parseInt(cidMatch[1], 10) : idx + 1;
+      const players = isFree || isScuola ? [] : person.split(',').map((p) => p.trim()).filter(Boolean);
+
+      slots.push({
+        hour,
+        time: `${String(hour).padStart(2, '0')}:${minute}`,
+        status,
+        players,
+        rawText: person,
+        cancellable: onclickL.includes('annulla('),
+        campoId,
+      });
+    }
+
+    courts.push({
+      id: idx + 1,
+      name: courtName,
+      surface: courtName.toLowerCase().includes('strescino') ? 'Erba sintetica' : 'Terra battuta',
+      slots,
+    });
+  });
+
+  return { date: isoDate, courts, clubStats };
+}
+
+// Decorate a parsed day for a specific viewer (marking their own bookings)
+function decorateCourtsForUser(courts, userFullName) {
+  const userLower = (userFullName || '').toLowerCase().trim();
+  return courts.map((c) => ({
+    ...c,
+    slots: c.slots.map((s) => {
+      const isMine = s.cancellable || (userLower && s.players.some((p) => p.toLowerCase() === userLower));
+      return {
+        ...s,
+        status: isMine ? 'mine' : s.status,
+      };
+    }),
+  }));
+}
+
+// Extract bookings for a target player (or '__ALL__' for all club bookings) from a cached day object
+function extractBookingsFromDay(dayObj, targetPlayer) {
+  const isoDate = dayObj.date;
+  const ds = isoDate.replace(/-/g, '');
+  const month = parseInt(ds.slice(4, 6), 10);
+  const lightStart = estimateLightStart(month);
+  const targetLower = targetPlayer && targetPlayer !== '__ALL__' ? targetPlayer.toLowerCase().trim() : '';
+  const results = [];
+
+  for (const c of dayObj.courts || []) {
+    for (const s of c.slots || []) {
+      if (!s.players || !s.players.length) continue;
+      if (s.status === 'free' || s.status === 'school' || s.status === 'past_free') continue;
+      const matches = !targetLower || s.players.some((p) => p.toLowerCase() === targetLower);
+      if (!matches) continue;
+
+      const gameType = s.players.length >= 3 ? 'doppio' : 'singolo';
+      const partners = targetLower
+        ? s.players.filter((p) => p.toLowerCase() !== targetLower)
+        : s.players.slice(1);
+      const hasLights = s.hour >= lightStart;
+      const baseCost = gameType === 'doppio' ? 5.0 : 7.0;
+      const lightsShare = hasLights ? (gameType === 'doppio' ? 1.0 : 2.0) : 0.0;
+
+      results.push({
+        date: isoDate,
+        ds,
+        hour: s.hour,
+        time: s.time,
+        court: c.name,
+        campoId: s.campoId || c.id,
+        players: s.players,
+        partners,
+        gameType,
+        lights: hasLights,
+        baseCost,
+        lightsShare,
+        estimatedCost: Math.round((baseCost + lightsShare) * 100) / 100,
+        cancellable: Boolean(s.cancellable),
+        isBooker: Boolean(targetLower && s.players[0] && s.players[0].toLowerCase() === targetLower),
+      });
+    }
+  }
+  return results;
+}
+
+function getSharedCacheFile(isoDate) {
+  return path.join(CACHE_DIR, `day_${isoDate}.json`);
+}
+
+function enumerateMonthRange(fromYm, toYm) {
+  const [fy, fm] = fromYm.split('-').map(Number);
+  const [ty, tm] = toYm.split('-').map(Number);
+  const start = new Date(Date.UTC(fy, fm - 1, 1));
+  const end = new Date(Date.UTC(ty, tm, 0));
+  const dates = [];
+  for (let d = new Date(start); d <= end; d.setUTCDate(d.getUTCDate() + 1)) {
+    dates.push(d.toISOString().slice(0, 10));
+  }
+  return dates;
+}
+
+async function fetchDayWithCache(session, isoDate, { forceRefresh = false, workerCookie = null } = {}) {
+  const today = session.profile.serverDate || new Date().toISOString().slice(0, 10);
+  const isPast = isoDate < today;
+  const cacheFile = getSharedCacheFile(isoDate);
+
+  if (!forceRefresh && isPast && fs.existsSync(cacheFile)) {
+    try {
+      return JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    } catch (_) {}
+  }
+
+  const ds = isoDate.replace(/-/g, '');
+  const res = await httpsRequest('GET', `/gestione/prenota.php?start=${ds}`, {
+    cookie: workerCookie || session.phpSession,
+  });
+  const parsed = parseDayHtml(res.body, isoDate);
+  const profile = parseProfile(res.body, session.username);
+  if (profile.authenticated) {
+    session.profile = profile;
+  }
+
+  if (isPast) {
+    try {
+      fs.writeFileSync(cacheFile, JSON.stringify(parsed));
+    } catch (_) {}
+  }
+  return parsed;
+}
+
+async function handleApi(req, res, parsedUrl) {
+  const sendJson = (code, obj) => {
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(obj));
+  };
+
+  const readBody = () =>
+    new Promise((resolve) => {
+      let data = '';
+      req.on('data', (c) => (data += c));
+      req.on('end', () => {
+        try {
+          resolve(data ? JSON.parse(data) : {});
+        } catch {
+          resolve({});
+        }
+      });
+    });
+
+  if (req.method === 'POST' && parsedUrl.pathname === '/api/login') {
+    const { username, password } = await readBody();
+    if (!username || !password) return sendJson(400, { ok: false, error: 'Inserisci username e password.' });
+    try {
+      const login = await loginToPortal(username, password);
+      if (!login.ok) return sendJson(401, login);
+      const token = crypto.randomBytes(24).toString('hex');
+      const session = {
+        token,
+        username,
+        password,
+        phpSession: login.cookie,
+        profile: login.profile,
+        members: null,
+      };
+      sessions.set(token, session);
+      const todayDay = parseDayHtml(login.initialHtml, login.profile.serverDate);
+      return sendJson(200, {
+        ok: true,
+        token,
+        updatedAt: new Date().toISOString(),
+        profile: login.profile,
+        todaySchedule: decorateCourtsForUser(todayDay.courts, login.profile.name),
+      });
+    } catch (err) {
+      return sendJson(502, { ok: false, error: `Errore connessione a ctimperia.it: ${err.message}` });
+    }
+  }
+
+  const token = req.headers['x-session-token'];
+  const session = token && sessions.get(token);
+  if (!session) {
+    return sendJson(401, { ok: false, error: 'Sessione scaduta. Effettua nuovamente il login.' });
+  }
+
+  if (req.method === 'POST' && parsedUrl.pathname === '/api/logout') {
+    try {
+      await httpsRequest('GET', '/gestione/serverside/logout.php', { cookie: session.phpSession });
+    } catch (_) {}
+    sessions.delete(token);
+    return sendJson(200, { ok: true });
+  }
+
+  if (req.method === 'GET' && parsedUrl.pathname === '/api/schedule') {
+    const isoDate = parsedUrl.searchParams.get('date') || session.profile.serverDate;
+    try {
+      const day = await fetchDayWithCache(session, isoDate, { forceRefresh: true });
+      return sendJson(200, {
+        ok: true,
+        date: isoDate,
+        updatedAt: new Date().toISOString(),
+        profile: session.profile,
+        courts: decorateCourtsForUser(day.courts, session.profile.name),
+        userBookings: extractBookingsFromDay(day, session.profile.name),
+      });
+    } catch (err) {
+      return sendJson(502, { ok: false, error: err.message });
+    }
+  }
+
+  if (req.method === 'GET' && parsedUrl.pathname === '/api/members') {
+    if (session.members) return sendJson(200, { ok: true, members: session.members });
+    try {
+      const ds = session.profile.serverDate.replace(/-/g, '');
+      const r = await httpsRequest('GET', `/gestione/prenota_scegli.php?data=${ds}21&campo=1`, {
+        cookie: session.phpSession,
+      });
+      const mSel = r.body.match(/<select name="giocatore2"[^>]*>([\s\S]*?)<\/select>/);
+      const members = [];
+      if (mSel) {
+        const optRe = /<option[^>]*value=["']([^"']*)["'][^>]*>([\s\S]*?)<\/option>/g;
+        let m;
+        while ((m = optRe.exec(mSel[1])) !== null) {
+          if (m[1].trim()) members.push({ id: m[1].trim(), label: stripTags(m[2]) });
+        }
+      }
+      session.members = members;
+      return sendJson(200, { ok: true, members });
+    } catch (err) {
+      return sendJson(502, { ok: false, error: err.message });
+    }
+  }
+
+  if (req.method === 'GET' && parsedUrl.pathname === '/api/slot-info') {
+    const date = (parsedUrl.searchParams.get('date') || '').replace(/-/g, '');
+    const hour = String(parsedUrl.searchParams.get('hour') || '').padStart(2, '0');
+    const campo = parsedUrl.searchParams.get('campo') || '1';
+    try {
+      const r = await httpsRequest(
+        'GET',
+        `/gestione/prenota_scegli.php?data=${date}${hour}&campo=${campo}`,
+        { cookie: session.phpSession }
+      );
+      const mLight = r.body.match(/Supplemento[^:]*:\s*<span[^>]*>&euro;\s*([0-9.,]+)<\/span>/i);
+      const mCampoVal = r.body.match(/<input[^>]*value="(\d+)"[^>]*name="campo"/i);
+      return sendJson(200, {
+        ok: true,
+        lightsFee: mLight ? parseFloat(mLight[1].replace(',', '.')) : 0,
+        campoSubmitValue: mCampoVal ? mCampoVal[1] : String(Math.max(0, parseInt(campo, 10) - 1)),
+      });
+    } catch (err) {
+      return sendJson(502, { ok: false, error: err.message });
+    }
+  }
+
+  if (req.method === 'POST' && parsedUrl.pathname === '/api/book') {
+    const { date, hour, campoId, gameType, players = [], twoHours = false } = await readBody();
+    if (!date || !hour || !campoId || !players.length) {
+      return sendJson(400, { ok: false, error: 'Parametri prenotazione incompleti.' });
+    }
+    try {
+      const ds = `${date.replace(/-/g, '')}${String(hour).padStart(2, '0')}`;
+      const prep = await httpsRequest(
+        'GET',
+        `/gestione/prenota_scegli.php?data=${ds}&campo=${campoId}&tipogioco=${encodeURIComponent(gameType || 'singolo')}`,
+        { cookie: session.phpSession }
+      );
+      const mCampoVal = prep.body.match(/<input[^>]*value="(\d+)"[^>]*name="campo"/i);
+      const campoSubmit = mCampoVal ? mCampoVal[1] : String(Math.max(0, Number(campoId) - 1));
+
+      const params = new URLSearchParams({
+        campo: campoSubmit,
+        data: ds,
+        tipogioco: gameType || 'singolo',
+        giocatore2: String(players[0] || ''),
+      });
+      if (gameType === 'doppio') {
+        params.set('giocatore3', String(players[1] || ''));
+        params.set('giocatore4', String(players[2] || ''));
+        params.set('prenota_ora_dopo', twoHours ? '1' : '0');
+      }
+
+      const bookRes = await httpsRequest('POST', '/gestione/serverside/prenota.php', {
+        cookie: session.phpSession,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+      });
+
+      const refreshed = await fetchDayWithCache(session, date, { forceRefresh: true });
+      return sendJson(200, {
+        ok: bookRes.status === 302 || bookRes.status === 200,
+        status: bookRes.status,
+        updatedAt: new Date().toISOString(),
+        profile: session.profile,
+        courts: decorateCourtsForUser(refreshed.courts, session.profile.name),
+      });
+    } catch (err) {
+      return sendJson(502, { ok: false, error: err.message });
+    }
+  }
+
+  if (req.method === 'POST' && parsedUrl.pathname === '/api/cancel') {
+    const { date, hour, campoId } = await readBody();
+    if (!date || !hour || !campoId) {
+      return sendJson(400, { ok: false, error: 'Parametri annullamento mancanti.' });
+    }
+    try {
+      const ds = `${date.replace(/-/g, '')}${String(hour).padStart(2, '0')}`;
+      await httpsRequest(
+        'GET',
+        `/gestione/serverside/prenota_annulla.php?data=${ds}&campo=${campoId}`,
+        { cookie: session.phpSession }
+      );
+      const refreshed = await fetchDayWithCache(session, date, { forceRefresh: true });
+      return sendJson(200, {
+        ok: true,
+        updatedAt: new Date().toISOString(),
+        profile: session.profile,
+        courts: decorateCourtsForUser(refreshed.courts, session.profile.name),
+      });
+    } catch (err) {
+      return sendJson(502, { ok: false, error: err.message });
+    }
+  }
+
+  // Multi-month & multi-member report endpoint (supports 2025-01 -> 2027-01 and any socio!)
+  if (req.method === 'GET' && parsedUrl.pathname === '/api/reports') {
+    const serverYm = (session.profile.serverDate || '2026-12-01').slice(0, 7);
+    const fromYm = parsedUrl.searchParams.get('from') || '2025-01';
+    const toYm = parsedUrl.searchParams.get('to') || '2027-01';
+    const selectedPlayer = parsedUrl.searchParams.get('player') || session.profile.name;
+    const dates = enumerateMonthRange(fromYm, toYm);
+    if (dates.length > 1100) {
+      return sendJson(400, { ok: false, error: 'Intervallo massimo consentito: 36 mesi.' });
+    }
+
+    try {
+      const today = session.profile.serverDate;
+      const uncached = dates.filter((d) => !(d < today && fs.existsSync(getSharedCacheFile(d))));
+      const workerCookies = [session.phpSession];
+      if (uncached.length > 12) {
+        const extras = await Promise.all(
+          [1, 2, 3, 4, 5].map(() => loginToPortal(session.username, session.password).catch(() => null))
+        );
+        extras.forEach((ex) => {
+          if (ex && ex.ok && ex.cookie) workerCookies.push(ex.cookie);
+        });
+      }
+
+      const bookings = [];
+      const monthlyClub = {};
+      const playerCounts = new Map();
+      const chunks = workerCookies.map(() => []);
+      dates.forEach((d, i) => chunks[i % workerCookies.length].push(d));
+
+      await Promise.all(
+        chunks.map(async (chunk, wIdx) => {
+          const wCookie = workerCookies[wIdx];
+          for (const isoDate of chunk) {
+            const day = await fetchDayWithCache(session, isoDate, { workerCookie: wCookie });
+            bookings.push(...extractBookingsFromDay(day, selectedPlayer));
+
+            const ym = isoDate.slice(0, 7);
+            if (!monthlyClub[ym]) monthlyClub[ym] = { booked: 0, free: 0, scuola: 0, total: 0, days: 0 };
+            monthlyClub[ym].booked += day.clubStats.booked;
+            monthlyClub[ym].free += day.clubStats.free;
+            monthlyClub[ym].scuola += day.clubStats.scuola;
+            monthlyClub[ym].total += day.clubStats.total;
+            monthlyClub[ym].days += 1;
+
+            const NON_PLAYER_RE = /inagib|manutenz|torneo|scuola|campionat|riservat|chius|pioggi|calcett|gara|corso|open|sociale|serie|next\s*gen|nex\s*gen|fit|stage|radun|festa|circol|trofeo|coppa|master|under|over|squadr|amichev|allenament|lezion|prova|test|pulizi|lavori|irrig|neve|vento|ghiacc|allert|meteo|evento|manifest|camp\s|estiv|invern|primav|autunn|\(|\)|\//i;
+            for (const c of day.courts || []) {
+              for (const s of c.slots || []) {
+                if (!s.players || !s.players.length || s.status === 'school') continue;
+                for (const p of s.players) {
+                  const pn = (p || '').trim();
+                  if (!pn || pn.length < 4 || NON_PLAYER_RE.test(pn) || /\d/.test(pn)) continue;
+                  playerCounts.set(pn, (playerCounts.get(pn) || 0) + 1);
+                }
+              }
+            }
+          }
+        })
+      );
+
+      bookings.sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+      const playersDirectory = Array.from(playerCounts.entries())
+        .map(([name, hours]) => ({ name, hours }))
+        .sort((a, b) => b.hours - a.hours);
+
+      return sendJson(200, {
+        ok: true,
+        updatedAt: new Date().toISOString(),
+        range: { from: fromYm, to: toYm, currentMonth: serverYm },
+        selectedPlayer,
+        profile: session.profile,
+        bookings,
+        monthlyClub,
+        playersDirectory,
+      });
+    } catch (err) {
+      return sendJson(502, { ok: false, error: err.message });
+    }
+  }
+
+  return sendJson(404, { ok: false, error: 'Endpoint non trovato.' });
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+const server = http.createServer(async (req, res) => {
+  const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
+  if (parsedUrl.pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: true, service: 'ct-imperia-mobile' }));
+    return;
+  }
+  if (parsedUrl.pathname.startsWith('/api/')) {
+    return handleApi(req, res, parsedUrl);
+  }
+
+  const publicDir = path.join(__dirname, 'public');
+  let filePath = path.join(publicDir, parsedUrl.pathname === '/' ? 'index.html' : parsedUrl.pathname);
+  if (!filePath.startsWith(publicDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    filePath = path.join(publicDir, 'index.html');
+  }
+  const ext = path.extname(filePath);
+  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+  fs.createReadStream(filePath).pipe(res);
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`CT Imperia Mobile server in ascolto su http://localhost:${PORT}`);
+});

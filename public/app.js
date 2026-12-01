@@ -1,0 +1,935 @@
+/* CT Imperia Mobile — Frontend Application (v2: 2025-2027, Multi-Socio Reports & Profile Switch) */
+(() => {
+  const MONTHS_IT = ['Gennaio','Febbraio','Marzo','Aprile','Maggio','Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
+  const MONTHS_SHORT = ['Gen','Feb','Mar','Apr','Mag','Giu','Lug','Ago','Set','Ott','Nov','Dic'];
+  const DAYS_SHORT = ['Dom','Lun','Mar','Mer','Gio','Ven','Sab'];
+  const DAYS_MON = [
+    { idx: 1, label: 'Lun' }, { idx: 2, label: 'Mar' }, { idx: 3, label: 'Mer' },
+    { idx: 4, label: 'Gio' }, { idx: 5, label: 'Ven' }, { idx: 6, label: 'Sab' }, { idx: 0, label: 'Dom' }
+  ];
+
+  const state = {
+    token: sessionStorage.getItem('ct_token') || '',
+    profile: null,
+    tab: 'book',
+    selectedDate: '',
+    schedule: [],
+    loadingSchedule: false,
+    viewMode: 'cards',
+    filterOnlyFree: false,
+    filterSurface: 'all',
+    filterBand: 'all',
+    members: [],
+    reportsLoaded: false,
+    loadingReports: false,
+    reportRange: { from: '2025-01', to: '2027-01' },
+    reportPlayer: '', // defaults to logged-in profile.name
+    reportPeriod: '2026', // 'all' | '2025' | '2026' | 'past' | 'future' | 'YYYY-MM'
+    reportChartYear: 'all', // 'all' | '2025' | '2026'
+    reportPlayerSearch: '',
+    playersDirectory: [],
+    bookings: [], // for reportPlayer
+    myBookings: [], // for logged-in user
+    monthlyClub: {},
+    mineFilter: 'upcoming',
+    mineSearch: '',
+    mineYearFilter: 'all',
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove('show'), 2800);
+  }
+
+  function fmtEuro(n) {
+    return '€ ' + Number(n || 0).toFixed(2).replace('.', ',');
+  }
+
+  function parseIsoDate(iso) {
+    const [y, m, d] = iso.split('-').map(Number);
+    return new Date(y, m - 1, d);
+  }
+
+  function addDays(iso, delta) {
+    const dt = parseIsoDate(iso);
+    dt.setDate(dt.getDate() + delta);
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+  }
+
+  function ymLabel(ym, short = false) {
+    const [y, m] = ym.split('-').map(Number);
+    return `${(short ? MONTHS_SHORT : MONTHS_IT)[m - 1]} ${short ? "'" + String(y).slice(2) : y}`;
+  }
+
+  function escapeHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function getSavedAccounts() {
+    try { return JSON.parse(localStorage.getItem('ct_recent_users') || '[]'); } catch { return []; }
+  }
+  function saveRecentAccount(username, name) {
+    const list = getSavedAccounts().filter((u) => u.username !== username);
+    list.unshift({ username, name });
+    localStorage.setItem('ct_recent_users', JSON.stringify(list.slice(0, 6)));
+  }
+
+  async function api(path, options = {}) {
+    const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+    if (state.token) headers['X-Session-Token'] = state.token;
+    const res = await fetch(path, { ...options, headers });
+    const data = await res.json().catch(() => ({ ok: false, error: 'Risposta non valida' }));
+    if (res.status === 401 && path !== '/api/login') {
+      logoutLocal();
+      throw new Error('Sessione scaduta');
+    }
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || `Errore HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function logoutLocal() {
+    state.token = '';
+    state.profile = null;
+    state.reportsLoaded = false;
+    state.reportPlayer = '';
+    state.bookings = [];
+    state.myBookings = [];
+    sessionStorage.removeItem('ct_token');
+    $('appView').classList.add('hidden');
+    $('loginView').classList.remove('hidden');
+    renderRecentAccountsOnLogin();
+  }
+
+  function renderRecentAccountsOnLogin() {
+    const box = $('recentAccountsBox');
+    if (!box) return;
+    const list = getSavedAccounts();
+    if (!list.length) { box.innerHTML = ''; return; }
+    box.innerHTML = `
+      <div style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
+        <div style="font-size:12px; font-weight:700; color:var(--ink-muted); margin-bottom:8px;">Accessi recenti</div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px;">
+          ${list.map((u) => `<button type="button" class="pill" data-fill-user="${escapeHtml(u.username)}" style="font-size:12px; padding:5px 10px;">${escapeHtml(u.name)} (${escapeHtml(u.username)})</button>`).join('')}
+        </div>
+      </div>`;
+    box.querySelectorAll('[data-fill-user]').forEach((b) => {
+      b.onclick = () => {
+        $('usernameInput').value = b.dataset.fillUser;
+        $('passwordInput').value = '';
+        $('passwordInput').focus();
+      };
+    });
+  }
+
+  function formatUpdatedTime(isoOrDate) {
+    const d = isoOrDate ? new Date(isoOrDate) : new Date();
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mi = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return `${dd}/${mm} · ${hh}:${mi}:${ss}`;
+  }
+
+  function markUpdated(ts) {
+    state.lastUpdatedAt = ts || new Date().toISOString();
+    const lbl = $('lastUpdatedLabel');
+    if (lbl) lbl.textContent = `Ultimo aggiornamento: ${formatUpdatedTime(state.lastUpdatedAt)}`;
+  }
+
+  function setRefreshingUI(busy) {
+    const btn = $('refreshNowBtn');
+    const ico = $('refreshIcon');
+    if (btn) btn.disabled = busy;
+    if (ico) ico.classList.toggle('spin', busy);
+  }
+
+  function updateHeader() {
+    if (!state.profile) return;
+    $('creditAmount').textContent = fmtEuro(state.profile.credits);
+    $('headerUserSub').textContent = `${state.profile.name} · ${state.profile.activeBookings} attive`;
+    const titles = {
+      book: 'Prenota Campo',
+      mine: 'Le Mie Prenotazioni',
+      reports: 'Report & Statistiche',
+      profile: 'Profilo Socio',
+    };
+    $('pageTitle').textContent = titles[state.tab] || 'CT Imperia';
+    if (state.lastUpdatedAt) {
+      const lbl = $('lastUpdatedLabel');
+      if (lbl) lbl.textContent = `Ultimo aggiornamento: ${formatUpdatedTime(state.lastUpdatedAt)}`;
+    }
+  }
+
+  async function loadSchedule(isoDate) {
+    state.selectedDate = isoDate;
+    state.loadingSchedule = true;
+    setRefreshingUI(true);
+    render();
+    try {
+      const data = await api(`/api/schedule?date=${encodeURIComponent(isoDate)}`);
+      state.schedule = data.courts || [];
+      if (data.profile) state.profile = data.profile;
+      markUpdated(data.updatedAt);
+      updateHeader();
+    } catch (e) {
+      showToast(e.message);
+    } finally {
+      state.loadingSchedule = false;
+      setRefreshingUI(false);
+      render();
+    }
+  }
+
+  async function ensureMembers() {
+    if (state.members.length) return state.members;
+    try {
+      const data = await api('/api/members');
+      state.members = data.members || [];
+    } catch (_) {}
+    return state.members;
+  }
+
+  async function loadReports(player = state.reportPlayer || state.profile?.name) {
+    state.reportPlayer = player;
+    state.loadingReports = true;
+    setRefreshingUI(true);
+    render();
+    try {
+      const url = `/api/reports?from=${encodeURIComponent(state.reportRange.from)}&to=${encodeURIComponent(state.reportRange.to)}&player=${encodeURIComponent(player)}`;
+      const data = await api(url);
+      state.bookings = data.bookings || [];
+      if (player === state.profile?.name) {
+        state.myBookings = data.bookings || [];
+      }
+      state.monthlyClub = data.monthlyClub || {};
+      if (data.playersDirectory) state.playersDirectory = data.playersDirectory;
+      if (data.profile) state.profile = data.profile;
+      state.reportsLoaded = true;
+      markUpdated(data.updatedAt);
+      updateHeader();
+    } catch (e) {
+      showToast('Errore caricamento report: ' + e.message);
+    } finally {
+      state.loadingReports = false;
+      setRefreshingUI(false);
+      render();
+    }
+  }
+
+  // ---------- BOOKING TAB ----------
+  function renderBookTab() {
+    const today = state.profile?.serverDate || new Date().toISOString().slice(0, 10);
+    const days = Array.from({ length: 14 }, (_, i) => addDays(today, i));
+    const dateChips = days.map((iso) => {
+      const dt = parseIsoDate(iso);
+      const isActive = iso === state.selectedDate;
+      const isToday = iso === today;
+      return `
+        <button class="date-chip ${isActive ? 'active' : ''}" data-date="${iso}">
+          <span class="dow">${isToday ? 'Oggi' : DAYS_SHORT[dt.getDay()]}</span>
+          <span class="dom tabular">${dt.getDate()}</span>
+          <span class="mon">${MONTHS_SHORT[dt.getMonth()]}</span>
+        </button>`;
+    }).join('');
+
+    let courts = state.schedule;
+    if (state.filterSurface === 'clay') courts = courts.filter((c) => !c.name.toLowerCase().includes('strescino'));
+    if (state.filterSurface === 'synth') courts = courts.filter((c) => c.name.toLowerCase().includes('strescino'));
+
+    const matchBand = (h) => {
+      if (state.filterBand === 'morning') return h < 13;
+      if (state.filterBand === 'afternoon') return h >= 13 && h < 18;
+      if (state.filterBand === 'evening') return h >= 18;
+      return true;
+    };
+
+    const totalFree = courts.reduce(
+      (acc, c) => acc + c.slots.filter((s) => s.status === 'free' && matchBand(s.hour)).length,
+      0
+    );
+
+    let bodyHtml = '';
+    if (state.loadingSchedule) {
+      bodyHtml = `<div class="card" style="text-align:center; padding:36px 16px; color:var(--ink-muted);">Aggiornamento disponibilità live da ctimperia.it...</div>`;
+    } else if (!courts.length) {
+      bodyHtml = `<div class="card" style="text-align:center; padding:32px 16px; color:var(--ink-muted);">Nessun campo trovato per i filtri selezionati.</div>`;
+    } else if (state.viewMode === 'cards') {
+      bodyHtml = `<div class="courts-grid">${courts.map((c) => {
+        const visibleSlots = c.slots.filter((s) => {
+          if (!matchBand(s.hour)) return false;
+          if (state.filterOnlyFree) return s.status === 'free' || s.status === 'mine';
+          return s.status !== 'past_free';
+        });
+        const freeCount = c.slots.filter((s) => s.status === 'free' && matchBand(s.hour)).length;
+        const isSynth = c.name.toLowerCase().includes('strescino');
+        return `
+          <div class="card">
+            <div class="court-head">
+              <div>
+                <h3 class="court-name"><span class="surface-dot ${isSynth ? 'synth' : ''}"></span>${escapeHtml(c.name)}</h3>
+                <div style="font-size:12px; color:var(--ink-muted); margin-top:2px;">${isSynth ? 'Erba sintetica · Tennis/Calcetto' : 'Terra battuta · Illuminato'}</div>
+              </div>
+              <span class="badge ${freeCount > 0 ? 'badge-free' : 'badge-muted'} tabular">${freeCount} liberi</span>
+            </div>
+            <div class="slots-chips">
+              ${visibleSlots.length ? visibleSlots.map((s) => {
+                if (s.status === 'free') {
+                  return `<button class="slot-btn tabular" data-book-court="${c.id}" data-book-name="${escapeHtml(c.name)}" data-book-hour="${s.hour}" data-book-time="${s.time}">${s.time}</button>`;
+                }
+                if (s.status === 'mine') {
+                  return `<button class="slot-btn mine tabular" data-mine-court="${c.id}" data-mine-name="${escapeHtml(c.name)}" data-mine-hour="${s.hour}" data-mine-time="${s.time}" data-mine-players="${escapeHtml(s.players.join(', '))}" data-mine-cancel="${s.cancellable ? '1' : '0'}">${s.time} · Tu</button>`;
+                }
+                if (s.status === 'school') {
+                  return `<span class="slot-btn school tabular" title="Scuola Tennis">${s.time} Scuola</span>`;
+                }
+                return `<span class="slot-btn occupied tabular" title="${escapeHtml(s.rawText)}">${s.time}</span>`;
+              }).join('') : `<span style="font-size:13px; color:var(--ink-subtle);">Nessuna fascia disponibile</span>`}
+            </div>
+          </div>`;
+      }).join('')}</div>`;
+    } else {
+      const hours = Array.from({ length: 17 }, (_, i) => i + 7).filter(matchBand);
+      bodyHtml = `
+        <div class="matrix-wrap">
+          <table class="matrix-table">
+            <thead>
+              <tr>
+                <th class="matrix-hour">Ora</th>
+                ${courts.map((c) => `<th>${escapeHtml(c.name.replace('Imperia ', 'Imp. '))}</th>`).join('')}
+              </tr>
+            </thead>
+            <tbody>
+              ${hours.map((h) => `
+                <tr>
+                  <td class="matrix-hour tabular">${String(h).padStart(2, '0')}:00</td>
+                  ${courts.map((c) => {
+                    const s = c.slots.find((sl) => sl.hour === h);
+                    if (!s) return `<td><span class="m-cell past">—</span></td>`;
+                    if (s.status === 'free') return `<td><div class="m-cell free" data-book-court="${c.id}" data-book-name="${escapeHtml(c.name)}" data-book-hour="${s.hour}" data-book-time="${s.time}">Libero</div></td>`;
+                    if (s.status === 'mine') return `<td><div class="m-cell mine" data-mine-court="${c.id}" data-mine-name="${escapeHtml(c.name)}" data-mine-hour="${s.hour}" data-mine-time="${s.time}" data-mine-players="${escapeHtml(s.players.join(', '))}" data-mine-cancel="${s.cancellable ? '1' : '0'}">Tuo</div></td>`;
+                    if (s.status === 'school') return `<td><div class="m-cell school">Scuola</div></td>`;
+                    if (s.status === 'past_free') return `<td><div class="m-cell past">—</div></td>`;
+                    const shortP = s.players[0] ? s.players[0].split(' ').pop() : 'Occ.';
+                    return `<td><div class="m-cell occupied" title="${escapeHtml(s.rawText)}">${escapeHtml(shortP)}</div></td>`;
+                  }).join('')}
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>`;
+    }
+
+    return `
+      <div class="date-strip-wrap">
+        <div class="date-strip">${dateChips}</div>
+        <label class="date-picker-btn" title="Scegli un'altra data">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="3"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <input id="customDateInput" type="date" value="${state.selectedDate}" />
+        </label>
+      </div>
+
+      <div class="filter-row">
+        <button class="pill ${state.filterOnlyFree ? 'active' : ''}" data-filter-free="1">Solo liberi (${totalFree})</button>
+        <button class="pill ${state.filterSurface === 'all' ? 'active' : ''}" data-surface="all">Tutti i campi</button>
+        <button class="pill ${state.filterSurface === 'clay' ? 'active' : ''}" data-surface="clay">Terra battuta</button>
+        <button class="pill ${state.filterSurface === 'synth' ? 'active' : ''}" data-surface="synth">Strescino</button>
+        <button class="pill ${state.filterBand === 'morning' ? 'active' : ''}" data-band="morning">Mattina</button>
+        <button class="pill ${state.filterBand === 'afternoon' ? 'active' : ''}" data-band="afternoon">Pomeriggio</button>
+        <button class="pill ${state.filterBand === 'evening' ? 'active' : ''}" data-band="evening">Sera</button>
+      </div>
+
+      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:12px;">
+        <div style="font-size:13px; color:var(--ink-muted); font-weight:600;">
+          ${DAYS_SHORT[parseIsoDate(state.selectedDate).getDay()]} ${parseIsoDate(state.selectedDate).getDate()} ${MONTHS_IT[parseIsoDate(state.selectedDate).getMonth()]} ${parseIsoDate(state.selectedDate).getFullYear()}
+        </div>
+        <div class="segmented">
+          <button class="${state.viewMode === 'cards' ? 'active' : ''}" data-view="cards">Per Campo</button>
+          <button class="${state.viewMode === 'matrix' ? 'active' : ''}" data-view="matrix">Griglia</button>
+        </div>
+      </div>
+
+      ${bodyHtml}
+    `;
+  }
+
+  // ---------- BOOKING BOTTOM SHEET ----------
+  async function openBookSheet(campoId, courtName, hour, time) {
+    openSheet(`<div class="sheet-handle"></div><div style="text-align:center; padding:24px 0; color:var(--ink-muted);">Caricamento dettagli prenotazione...</div>`);
+    const [members, slotInfo] = await Promise.all([
+      ensureMembers(),
+      api(`/api/slot-info?date=${encodeURIComponent(state.selectedDate)}&hour=${hour}&campo=${campoId}`).catch(() => ({ lightsFee: hour >= 17 ? 4 : 0 })),
+    ]);
+
+    const lightsFee = slotInfo.lightsFee || 0;
+    const freqMap = {};
+    state.myBookings.forEach((b) => b.partners.forEach((p) => (freqMap[p] = (freqMap[p] || 0) + 1)));
+    const frequentNames = Object.entries(freqMap).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([n]) => n);
+
+    let gameType = 'singolo';
+    let twoHours = false;
+    let selectedPlayers = [];
+
+    function findMemberByFullName(fullName) {
+      const parts = fullName.toLowerCase().split(' ');
+      return members.find((m) => parts.every((p) => m.label.toLowerCase().includes(p)));
+    }
+
+    function renderSheet() {
+      const needed = gameType === 'doppio' ? 3 : 1;
+      const base = gameType === 'doppio' ? 5 : 7;
+      const mult = gameType === 'doppio' && twoHours ? 2 : 1;
+      const lightShare = lightsFee ? lightsFee / (gameType === 'doppio' ? 4 : 2) : 0;
+      const estTotal = (base + lightShare) * mult;
+      const newBal = (state.profile?.credits || 0) - estTotal;
+
+      $('sheetContent').innerHTML = `
+        <div class="sheet-handle"></div>
+        <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin-bottom:14px;">
+          <div>
+            <span class="badge badge-clay">${escapeHtml(courtName)}</span>
+            <h3 style="margin:6px 0 2px; font-size:20px; font-family:'Fraunces',serif;">${time} · ${state.selectedDate.split('-').reverse().join('/')}</h3>
+            <div style="font-size:12.5px; color:var(--ink-muted);">${lightsFee > 0 ? `Include supplemento luci (${fmtEuro(lightsFee)} campo)` : 'Fascia diurna senza supplemento luci'}</div>
+          </div>
+          <button id="closeSheetBtn" class="btn btn-ghost" style="padding:8px 11px; border-radius:10px; font-size:13px;">Chiudi</button>
+        </div>
+        <div class="field-group">
+          <span class="field-label">Tipo di gioco</span>
+          <div class="segmented" style="width:100%; display:grid; grid-template-columns:1fr 1fr;">
+            <button type="button" class="${gameType === 'singolo' ? 'active' : ''}" id="gtSingolo">Singolo (€ 7/g)</button>
+            <button type="button" class="${gameType === 'doppio' ? 'active' : ''}" id="gtDoppio">Doppio (€ 5/g)</button>
+          </div>
+        </div>
+        ${gameType === 'doppio' ? `
+          <label style="display:flex; align-items:center; gap:8px; font-size:13.5px; font-weight:600; margin-bottom:14px; cursor:pointer;">
+            <input type="checkbox" id="chkTwoHours" ${twoHours ? 'checked' : ''} />
+            Prenota anche l'ora successiva (2 ore doppio)
+          </label>` : ''}
+        ${frequentNames.length ? `
+          <div class="field-group">
+            <span class="field-label">Compagni frequenti</span>
+            <div style="display:flex; flex-wrap:wrap; gap:6px;">
+              ${frequentNames.map((fn) => `<button type="button" class="pill" data-quick-partner="${escapeHtml(fn)}" style="font-size:12px; padding:5px 10px;">+ ${escapeHtml(fn)}</button>`).join('')}
+            </div>
+          </div>` : ''}
+        <div class="field-group">
+          <label class="field-label">Seleziona ${needed === 1 ? 'il 2° giocatore' : `i ${needed} compagni`} (${selectedPlayers.length}/${needed})</label>
+          ${selectedPlayers.length ? `
+            <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+              ${selectedPlayers.map((p, i) => `<span class="badge badge-free" style="padding:5px 10px; font-size:12.5px;">${escapeHtml(p.label)}<button type="button" data-rm-p="${i}" style="border:none;background:none;color:inherit;font-weight:800;cursor:pointer;margin-left:4px;">×</button></span>`).join('')}
+            </div>` : ''}
+          <input id="memberSearchInput" class="field-input" type="text" placeholder="Cerca socio per cognome o nome..." />
+          <div id="memberResults" style="max-height:150px; overflow-y:auto; margin-top:6px; border:1px solid var(--border); border-radius:12px; display:none;"></div>
+        </div>
+        <div style="background:var(--bg); border-radius:14px; padding:12px 14px; margin:14px 0; font-size:13px;">
+          <div style="display:flex; justify-content:space-between; margin-bottom:4px;"><span style="color:var(--ink-muted);">Quota campo stimata</span><strong class="tabular">${fmtEuro(estTotal)}</strong></div>
+          <div style="display:flex; justify-content:space-between;"><span style="color:var(--ink-muted);">Saldo residuo stimato</span><strong class="tabular" style="color:${newBal < 0 ? 'var(--danger)' : 'var(--forest)'};">${fmtEuro(newBal)}</strong></div>
+        </div>
+        <button id="confirmBookBtn" class="btn btn-primary" ${selectedPlayers.length < needed ? 'disabled' : ''}>Conferma prenotazione reale</button>
+      `;
+
+      $('closeSheetBtn').onclick = closeSheet;
+      $('gtSingolo').onclick = () => { gameType = 'singolo'; twoHours = false; selectedPlayers = selectedPlayers.slice(0, 1); renderSheet(); };
+      $('gtDoppio').onclick = () => { gameType = 'doppio'; renderSheet(); };
+      if ($('chkTwoHours')) $('chkTwoHours').onchange = (e) => { twoHours = e.target.checked; renderSheet(); };
+      $('sheetContent').querySelectorAll('[data-rm-p]').forEach((b) => { b.onclick = () => { selectedPlayers.splice(Number(b.dataset.rmP), 1); renderSheet(); }; });
+      $('sheetContent').querySelectorAll('[data-quick-partner]').forEach((b) => {
+        b.onclick = () => {
+          const m = findMemberByFullName(b.dataset.quickPartner);
+          if (m && !selectedPlayers.some((x) => x.id === m.id) && selectedPlayers.length < needed) { selectedPlayers.push(m); renderSheet(); }
+        };
+      });
+      const searchEl = $('memberSearchInput');
+      const resEl = $('memberResults');
+      searchEl.oninput = () => {
+        const q = searchEl.value.trim().toLowerCase();
+        if (q.length < 2) { resEl.style.display = 'none'; return; }
+        const hits = members.filter((m) => m.label.toLowerCase().includes(q) && !selectedPlayers.some((x) => x.id === m.id)).slice(0, 12);
+        resEl.innerHTML = hits.length
+          ? hits.map((m) => `<div data-pick-id="${m.id}" data-pick-label="${escapeHtml(m.label)}" style="padding:10px 12px; border-bottom:1px solid var(--border); cursor:pointer; font-size:13.5px;">${escapeHtml(m.label)}</div>`).join('')
+          : `<div style="padding:10px 12px; color:var(--ink-subtle); font-size:13px;">Nessun socio trovato</div>`;
+        resEl.style.display = 'block';
+        resEl.querySelectorAll('[data-pick-id]').forEach((row) => {
+          row.onclick = () => {
+            if (selectedPlayers.length < needed) { selectedPlayers.push({ id: row.dataset.pickId, label: row.dataset.pickLabel }); renderSheet(); }
+          };
+        });
+      };
+      $('confirmBookBtn').onclick = async () => {
+        const btn = $('confirmBookBtn');
+        btn.disabled = true;
+        btn.textContent = 'Invio prenotazione a ctimperia.it...';
+        try {
+          const resp = await api('/api/book', {
+            method: 'POST',
+            body: JSON.stringify({ date: state.selectedDate, hour, campoId, gameType, twoHours, players: selectedPlayers.map((p) => p.id) }),
+          });
+          state.schedule = resp.courts || state.schedule;
+          if (resp.profile) state.profile = resp.profile;
+          state.reportsLoaded = false;
+          closeSheet();
+          updateHeader();
+          render();
+          showToast(`Prenotato ${courtName} alle ${time}!`);
+        } catch (err) {
+          showToast('Errore: ' + err.message);
+          btn.disabled = false;
+          btn.textContent = 'Conferma prenotazione reale';
+        }
+      };
+    }
+    renderSheet();
+  }
+
+  function openMineSlotSheet(campoId, courtName, hour, time, players, cancellable) {
+    openSheet(`
+      <div class="sheet-handle"></div>
+      <span class="badge badge-clay">La tua prenotazione</span>
+      <h3 style="margin:8px 0 4px; font-family:'Fraunces',serif; font-size:21px;">${escapeHtml(courtName)} · ${time}</h3>
+      <div style="font-size:13.5px; color:var(--ink-muted); margin-bottom:14px;">${state.selectedDate.split('-').reverse().join('/')} · ${escapeHtml(players)}</div>
+      <div style="display:flex; gap:10px;">
+        ${cancellable ? `<button id="doCancelBtn" class="btn btn-clay" style="background:var(--danger);">Annulla prenotazione</button>` : ''}
+        <button id="closeMineBtn" class="btn btn-ghost" style="width:100%;">Chiudi</button>
+      </div>
+    `);
+    $('closeMineBtn').onclick = closeSheet;
+    if ($('doCancelBtn')) {
+      $('doCancelBtn').onclick = async () => {
+        $('doCancelBtn').disabled = true;
+        $('doCancelBtn').textContent = 'Annullamento...';
+        try {
+          const resp = await api('/api/cancel', { method: 'POST', body: JSON.stringify({ date: state.selectedDate, hour, campoId }) });
+          state.schedule = resp.courts || state.schedule;
+          if (resp.profile) state.profile = resp.profile;
+          state.reportsLoaded = false;
+          closeSheet();
+          updateHeader();
+          render();
+          showToast('Prenotazione annullata. Crediti restituiti.');
+        } catch (err) {
+          showToast('Errore: ' + err.message);
+        }
+      };
+    }
+  }
+
+  // ---------- MY BOOKINGS TAB ----------
+  function renderMineTab() {
+    if (!state.reportsLoaded && !state.loadingReports) {
+      loadReports(state.profile?.name);
+      return `<div class="card" style="text-align:center; padding:36px 16px; color:var(--ink-muted);">Sincronizzazione prenotazioni 2025–2027 da ctimperia.it...</div>`;
+    }
+    if (state.loadingReports) {
+      return `<div class="card" style="text-align:center; padding:36px 16px; color:var(--ink-muted);">Caricamento storico 2025–2027 in corso...</div>`;
+    }
+
+    const today = state.profile?.serverDate || '2026-12-01';
+    const src = state.myBookings.length || state.reportPlayer === state.profile?.name ? state.myBookings : state.bookings;
+    const upcoming = src.filter((b) => b.date >= today);
+    const past = src.filter((b) => b.date < today).slice().reverse();
+    const list = (state.mineFilter === 'upcoming' ? upcoming : past).filter((b) => {
+      if (state.mineFilter === 'past' && state.mineYearFilter !== 'all' && !b.date.startsWith(state.mineYearFilter)) return false;
+      if (!state.mineSearch.trim()) return true;
+      const q = state.mineSearch.toLowerCase();
+      return b.court.toLowerCase().includes(q) || b.players.join(' ').toLowerCase().includes(q) || b.date.includes(q);
+    });
+
+    return `
+      <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:12px;">
+        <div class="segmented">
+          <button class="${state.mineFilter === 'upcoming' ? 'active' : ''}" data-mine-tab="upcoming">Prossime (${upcoming.length})</button>
+          <button class="${state.mineFilter === 'past' ? 'active' : ''}" data-mine-tab="past">Storico (${past.length})</button>
+        </div>
+        ${state.mineFilter === 'past' ? `
+          <div class="segmented">
+            <button class="${state.mineYearFilter === 'all' ? 'active' : ''}" data-mine-yr="all">Tutti</button>
+            <button class="${state.mineYearFilter === '2026' ? 'active' : ''}" data-mine-yr="2026">2026</button>
+            <button class="${state.mineYearFilter === '2025' ? 'active' : ''}" data-mine-yr="2025">2025</button>
+          </div>` : `<button id="refreshMineBtn" class="btn btn-ghost" style="padding:7px 12px; font-size:12.5px;">Aggiorna</button>`}
+      </div>
+
+      <input id="mineSearchInput" class="field-input" type="search" value="${escapeHtml(state.mineSearch)}" placeholder="Filtra per compagno, campo o data..." style="margin-bottom:12px;" />
+
+      <div class="card">
+        ${list.length ? list.map((b) => {
+          const dt = parseIsoDate(b.date);
+          const isPast = b.date < today;
+          return `
+            <div class="booking-item">
+              <div style="display:flex; gap:12px; min-width:0;">
+                <div class="booking-date-box ${isPast ? 'past' : ''}">
+                  <div class="d tabular">${dt.getDate()}</div>
+                  <div class="m">${MONTHS_SHORT[dt.getMonth()]} '${String(dt.getFullYear()).slice(2)}</div>
+                </div>
+                <div style="min-width:0;">
+                  <div style="font-weight:800; font-size:15px;">${escapeHtml(b.court)} · <span class="tabular">${b.time}</span></div>
+                  <div style="font-size:13px; color:var(--ink-muted); margin-top:2px;">${escapeHtml(b.partners.join(', ') || b.players.join(', '))}</div>
+                  <div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:6px;">
+                    <span class="badge badge-muted">${b.gameType === 'doppio' ? 'Doppio' : 'Singolo'}</span>
+                    ${b.lights ? `<span class="badge badge-amber">Luci</span>` : ''}
+                    <span class="badge badge-free tabular">${fmtEuro(b.estimatedCost)}</span>
+                  </div>
+                </div>
+              </div>
+              ${b.cancellable ? `<button class="btn btn-danger-soft" data-cancel-booking="${b.date}|${b.hour}|${b.campoId}">Annulla</button>` : ''}
+            </div>`;
+        }).join('') : `<div style="text-align:center; padding:26px 10px; color:var(--ink-muted);">Nessuna prenotazione trovata.</div>`}
+      </div>
+    `;
+  }
+
+  // ---------- REPORTS TAB (2025-2027 + MULTI-SOCIO SELECTOR) ----------
+  function renderReportsTab() {
+    if (!state.reportsLoaded && !state.loadingReports) {
+      loadReports(state.profile?.name);
+      return `<div class="card" style="text-align:center; padding:36px 16px; color:var(--ink-muted);">Generazione report 2025–2027 da ctimperia.it...</div>`;
+    }
+    if (state.loadingReports) {
+      return `<div class="card" style="text-align:center; padding:36px 16px; color:var(--ink-muted);">Caricamento report per <strong>${escapeHtml(state.reportPlayer)}</strong> (2025–2027)...</div>`;
+    }
+
+    const currentYm = (state.profile?.serverDate || '2026-12-01').slice(0, 7);
+    const allMonths = Object.keys(state.monthlyClub).sort();
+    const chartMonths = state.reportChartYear === 'all'
+      ? allMonths
+      : allMonths.filter((m) => m.startsWith(state.reportChartYear));
+
+    const byMonth = {};
+    allMonths.forEach((m) => (byMonth[m] = { count: 0, spend: 0, lights: 0 }));
+    state.bookings.forEach((b) => {
+      const ym = b.date.slice(0, 7);
+      if (!byMonth[ym]) byMonth[ym] = { count: 0, spend: 0, lights: 0 };
+      byMonth[ym].count += 1;
+      byMonth[ym].spend += b.estimatedCost;
+      if (b.lights) byMonth[ym].lights += 1;
+    });
+
+    const filtered = state.bookings.filter((b) => {
+      const ym = b.date.slice(0, 7);
+      if (state.reportPeriod === 'all') return true;
+      if (state.reportPeriod === '2025') return ym.startsWith('2025');
+      if (state.reportPeriod === '2026') return ym.startsWith('2026');
+      if (state.reportPeriod === 'past') return ym < currentYm;
+      if (state.reportPeriod === 'future') return ym >= currentYm;
+      return ym === state.reportPeriod;
+    });
+
+    const totalHours = filtered.length;
+    const totalSpend = filtered.reduce((s, b) => s + b.estimatedCost, 0);
+    const courtCounts = {};
+    const partnerCounts = {};
+    const heat = {};
+    DAYS_MON.forEach((d) => (heat[d.idx] = [0, 0, 0]));
+    filtered.forEach((b) => {
+      courtCounts[b.court] = (courtCounts[b.court] || 0) + 1;
+      b.partners.forEach((p) => (partnerCounts[p] = (partnerCounts[p] || 0) + 1));
+      const dow = parseIsoDate(b.date).getDay();
+      heat[dow][b.hour < 13 ? 0 : b.hour < 18 ? 1 : 2] += 1;
+    });
+    const topCourt = Object.entries(courtCounts).sort((a, b) => b[1] - a[1])[0];
+    const topPartner = Object.entries(partnerCounts).sort((a, b) => b[1] - a[1])[0];
+    const maxMonthCount = Math.max(1, ...chartMonths.map((m) => byMonth[m].count));
+    const maxHeat = Math.max(1, ...Object.values(heat).flat());
+
+    // Build socio selector options
+    const pSearch = state.reportPlayerSearch.trim().toLowerCase();
+    const topSoci = state.playersDirectory.filter((p) => !pSearch || p.name.toLowerCase().includes(pSearch)).slice(0, 80);
+
+    return `
+      <!-- SOCIO SELECTOR CARD -->
+      <div class="card" style="margin-bottom:12px;">
+        <div class="section-title" style="margin-bottom:8px;">
+          <span>Socio analizzato</span>
+          ${state.reportPlayer !== state.profile?.name ? `<button id="resetMyReportBtn" class="pill" style="padding:4px 10px; font-size:11.5px;">Torna a ${escapeHtml(state.profile?.name)}</button>` : `<span class="badge badge-free">Il tuo profilo</span>`}
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <select id="socioReportSelect" class="field-select" style="flex:1; min-width:200px; padding:10px 12px; font-size:14px; font-weight:700;">
+            <option value="${escapeHtml(state.profile?.name)}" ${state.reportPlayer === state.profile?.name ? 'selected' : ''}>${escapeHtml(state.profile?.name)} (Tu)</option>
+            <option value="__ALL__" ${state.reportPlayer === '__ALL__' ? 'selected' : ''}>Tutti i soci (Circolo intero)</option>
+            ${topSoci.filter((p) => p.name !== state.profile?.name).map((p) => `<option value="${escapeHtml(p.name)}" ${state.reportPlayer === p.name ? 'selected' : ''}>${escapeHtml(p.name)} (${p.hours} ore)</option>`).join('')}
+          </select>
+        </div>
+      </div>
+
+      <!-- PERIOD FILTERS -->
+      <div class="filter-row">
+        <button class="pill ${state.reportPeriod === 'all' ? 'active' : ''}" data-rep-p="all">2025 + 2026 + Gen '27</button>
+        <button class="pill ${state.reportPeriod === '2025' ? 'active' : ''}" data-rep-p="2025">Tutto il 2025</button>
+        <button class="pill ${state.reportPeriod === '2026' ? 'active' : ''}" data-rep-p="2026">Tutto il 2026</button>
+        <button class="pill ${state.reportPeriod === 'future' ? 'active' : ''}" data-rep-p="future">Dic '26 & Gen '27</button>
+        <button id="exportCsvBtn" class="pill" style="background:var(--forest-light); color:var(--forest); border-color:transparent;">Esporta CSV</button>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Ore prenotate</div>
+          <div class="kpi-value tabular">${totalHours}</div>
+          <div class="kpi-sub">${filtered.filter((b) => b.lights).length} con luci · ${filtered.filter((b) => b.gameType === 'doppio').length} doppi</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Spesa stimata</div>
+          <div class="kpi-value tabular">${fmtEuro(totalSpend)}</div>
+          <div class="kpi-sub">Media ${fmtEuro(totalHours ? totalSpend / totalHours : 0)}/ora</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Campo preferito</div>
+          <div class="kpi-value" style="font-size:20px;">${topCourt ? escapeHtml(topCourt[0]) : '—'}</div>
+          <div class="kpi-sub">${topCourt ? `${topCourt[1]} ore (${Math.round((topCourt[1] / totalHours) * 100)}%)` : 'Nessun dato'}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Partner top</div>
+          <div class="kpi-value" style="font-size:18px;">${topPartner ? escapeHtml(topPartner[0]) : '—'}</div>
+          <div class="kpi-sub">${topPartner ? `${topPartner[1]} partite insieme` : 'Nessun dato'}</div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px;">
+        <div class="section-title">
+          <span>Andamento mensile</span>
+          <div class="segmented">
+            <button class="${state.reportChartYear === 'all' ? 'active' : ''}" data-cy="all">Tutti</button>
+            <button class="${state.reportChartYear === '2025' ? 'active' : ''}" data-cy="2025">2025</button>
+            <button class="${state.reportChartYear === '2026' ? 'active' : ''}" data-cy="2026">2026</button>
+          </div>
+        </div>
+        <div style="display:flex; gap:4px; overflow-x:auto; padding-bottom:6px;">
+          ${chartMonths.map((ym) => {
+            const m = byMonth[ym] || { count: 0 };
+            const hPct = Math.round((m.count / maxMonthCount) * 100);
+            const isSel = state.reportPeriod === ym;
+            const color = isSel ? 'var(--clay)' : ym.startsWith('2025') ? '#5A8F7B' : ym >= currentYm ? 'var(--amber)' : 'var(--forest)';
+            return `
+              <button data-rep-p="${ym}" style="flex:0 0 auto; width:42px; border:none; background:${isSel ? 'var(--clay-light)' : 'transparent'}; border-radius:10px; padding:6px 2px; cursor:pointer; display:flex; flex-direction:column; align-items:center; gap:4px;">
+                <span class="tabular" style="font-size:11.5px; font-weight:800; color:var(--ink);">${m.count}</span>
+                <div style="height:92px; width:20px; display:flex; align-items:flex-end; background:var(--surface-alt); border-radius:6px; overflow:hidden;">
+                  <div style="width:100%; height:${Math.max(m.count ? 8 : 0, hPct)}%; background:${color}; border-radius:6px 6px 0 0;"></div>
+                </div>
+                <span style="font-size:10.5px; font-weight:700; color:${isSel ? 'var(--clay)' : 'var(--ink-muted)'};">${MONTHS_SHORT[Number(ym.slice(5)) - 1]} '${ym.slice(2, 4)}</span>
+              </button>`;
+          }).join('')}
+        </div>
+      </div>
+
+      <div class="report-grid">
+        <div class="card">
+          <div class="section-title"><span>Utilizzo per Campo</span></div>
+          ${Object.entries(courtCounts).sort((a, b) => b[1] - a[1]).map(([c, n]) => `
+            <div style="margin-bottom:10px;">
+              <div style="display:flex; justify-content:space-between; font-size:13px; font-weight:700; margin-bottom:4px;">
+                <span>${escapeHtml(c)}</span>
+                <span class="tabular">${n} ore (${Math.round((n / totalHours) * 100)}%)</span>
+              </div>
+              <div style="height:8px; background:var(--surface-alt); border-radius:99px; overflow:hidden;">
+                <div style="height:100%; width:${Math.round((n / totalHours) * 100)}%; background:var(--clay); border-radius:99px;"></div>
+              </div>
+            </div>`).join('') || `<div style="color:var(--ink-subtle); font-size:13px;">Nessun dato nel periodo.</div>`}
+        </div>
+
+        <div class="card">
+          <div class="section-title"><span>Compagni di Gioco</span></div>
+          ${Object.entries(partnerCounts).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([p, n]) => `
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:7px 0; border-bottom:1px solid var(--border); font-size:13.5px;">
+              <button data-jump-socio="${escapeHtml(p)}" style="background:none; border:none; padding:0; font:inherit; font-weight:600; color:var(--ink); cursor:pointer; text-align:left;">${escapeHtml(p)} →</button>
+              <span class="badge badge-free tabular">${n} ${n === 1 ? 'partita' : 'partite'}</span>
+            </div>`).join('') || `<div style="color:var(--ink-subtle); font-size:13px;">Nessun dato nel periodo.</div>`}
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="section-title"><span>Abitudini (Giorno × Fascia Oraria)</span></div>
+        <div style="display:grid; grid-template-columns:52px repeat(7,1fr); gap:6px; text-align:center; font-size:12px;">
+          <div></div>
+          ${DAYS_MON.map((d) => `<div style="font-weight:700; color:var(--ink-muted);">${d.label}</div>`).join('')}
+          ${['Matt.', 'Pom.', 'Sera'].map((lbl, bi) => `
+            <div style="text-align:left; font-weight:600; color:var(--ink-muted); display:flex; align-items:center;">${lbl}</div>
+            ${DAYS_MON.map((d) => {
+              const v = heat[d.idx][bi];
+              const alpha = v ? Math.max(0.2, v / maxHeat) : 0;
+              return `<div class="tabular" style="height:30px; border-radius:8px; display:grid; place-items:center; font-weight:700; background:${v ? `rgba(24,71,56,${alpha.toFixed(2)})` : 'var(--surface-alt)'}; color:${alpha > 0.5 ? '#fff' : 'var(--ink)'};">${v || '·'}</div>`;
+            }).join('')}
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  // ---------- PROFILE TAB ----------
+  function renderProfileTab() {
+    const p = state.profile;
+    return `
+      <div class="card" style="margin-bottom:12px; background:linear-gradient(135deg, #184738 0%, #245E4B 100%); color:#fff; border:none;">
+        <div style="font-size:12px; opacity:0.8; text-transform:uppercase; letter-spacing:0.06em;">Tessera Socio CT Imperia</div>
+        <div style="font-family:'Fraunces',serif; font-size:24px; font-weight:700; margin:4px 0 2px;">${escapeHtml(p.name)}</div>
+        <div style="font-size:12.5px; opacity:0.8; margin-bottom:14px;">Utente: ${escapeHtml(p.username)}</div>
+        <div style="display:flex; justify-content:space-between; align-items:flex-end;">
+          <div>
+            <div style="font-size:12px; opacity:0.78;">Crediti disponibili</div>
+            <div class="tabular" style="font-size:30px; font-weight:800;">${fmtEuro(p.credits)}</div>
+          </div>
+          <a href="https://www.ctimperia.it/gestione/ricarica.php" target="_blank" rel="noopener" class="btn" style="background:#D8E84B; color:#16221D; padding:10px 15px; text-decoration:none; font-size:13.5px;">Ricarica Nexi</a>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px;">
+        <div class="section-title"><span>Cambio Profilo & Sessione</span></div>
+        <p style="font-size:13px; color:var(--ink-muted); margin:0 0 12px;">Disconnettiti per accedere con le credenziali di un altro socio su ctimperia.it.</p>
+        <div style="display:flex; gap:8px;">
+          <button id="switchProfileBtn" class="btn btn-primary" style="flex:1;">Cambia profilo (Login)</button>
+          <button id="logoutBtn" class="btn btn-ghost" style="color:var(--danger);">Esci</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px;">
+        <div class="section-title"><span>Tariffe Campi · Soci 2026</span></div>
+        <div style="display:grid; gap:8px; font-size:14px;">
+          <div style="display:flex; justify-content:space-between;"><span>Singolo Adulti</span><strong class="tabular">€ 7,00 / giocatore</strong></div>
+          <div style="display:flex; justify-content:space-between;"><span>Doppio Adulti</span><strong class="tabular">€ 5,00 / giocatore</strong></div>
+          <div style="display:flex; justify-content:space-between;"><span>Singolo / Doppio Junior</span><strong class="tabular">€ 4,00 / € 3,00</strong></div>
+          <div style="display:flex; justify-content:space-between;"><span>Supplemento Luci</span><strong class="tabular">€ 4,00 / ora campo</strong></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-title"><span>Circolo Tennis Imperia</span></div>
+        <div style="font-size:13.5px; color:var(--ink-muted); line-height:1.6;">
+          Via San Lazzaro 70, 18100 Imperia (Porto Turistico)<br />
+          Tel. <a href="tel:0183650244" style="color:var(--forest); font-weight:700;">0183 650244</a> · info@ctimperia.it
+        </div>
+      </div>
+    `;
+  }
+
+  function exportCsv() {
+    const header = ['Data', 'Ora', 'Campo', 'Tipo', 'Giocatori', 'Luci', 'CostoStimatoEUR'];
+    const rows = state.bookings.map((b) => [b.date, b.time, b.court, b.gameType, `"${b.players.join(', ')}"`, b.lights ? 'Si' : 'No', b.estimatedCost.toFixed(2)]);
+    const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
+    a.download = `ct-imperia-${(state.reportPlayer || 'report').replace(/\s+/g, '_')}-${state.reportPeriod}.csv`;
+    a.click();
+    showToast('Report CSV scaricato');
+  }
+
+  function openSheet(html) { $('sheetContent').innerHTML = html; $('sheetBackdrop').classList.add('open'); }
+  function closeSheet() { $('sheetBackdrop').classList.remove('open'); }
+
+  function render() {
+    updateHeader();
+    const mc = $('mainContent');
+    if (state.tab === 'book') mc.innerHTML = renderBookTab();
+    else if (state.tab === 'mine') mc.innerHTML = renderMineTab();
+    else if (state.tab === 'reports') mc.innerHTML = renderReportsTab();
+    else if (state.tab === 'profile') mc.innerHTML = renderProfileTab();
+    bindViewEvents();
+  }
+
+  function bindViewEvents() {
+    const mc = $('mainContent');
+    mc.querySelectorAll('[data-date]').forEach((el) => { el.onclick = () => loadSchedule(el.dataset.date); });
+    if ($('customDateInput')) $('customDateInput').onchange = () => $('customDateInput').value && loadSchedule($('customDateInput').value);
+    mc.querySelectorAll('[data-filter-free]').forEach((el) => { el.onclick = () => { state.filterOnlyFree = !state.filterOnlyFree; render(); }; });
+    mc.querySelectorAll('[data-surface]').forEach((el) => { el.onclick = () => { state.filterSurface = el.dataset.surface; render(); }; });
+    mc.querySelectorAll('[data-band]').forEach((el) => { el.onclick = () => { state.filterBand = state.filterBand === el.dataset.band ? 'all' : el.dataset.band; render(); }; });
+    mc.querySelectorAll('[data-view]').forEach((el) => { el.onclick = () => { state.viewMode = el.dataset.view; render(); }; });
+    mc.querySelectorAll('[data-book-court]').forEach((el) => { el.onclick = () => openBookSheet(Number(el.dataset.bookCourt), el.dataset.bookName, Number(el.dataset.bookHour), el.dataset.bookTime); });
+    mc.querySelectorAll('[data-mine-court]').forEach((el) => { el.onclick = () => openMineSlotSheet(Number(el.dataset.mineCourt), el.dataset.mineName, Number(el.dataset.mineHour), el.dataset.mineTime, el.dataset.minePlayers, el.dataset.mineCancel === '1'); });
+    mc.querySelectorAll('[data-mine-tab]').forEach((el) => { el.onclick = () => { state.mineFilter = el.dataset.mineTab; render(); }; });
+    mc.querySelectorAll('[data-mine-yr]').forEach((el) => { el.onclick = () => { state.mineYearFilter = el.dataset.mineYr; render(); }; });
+    if ($('mineSearchInput')) $('mineSearchInput').oninput = (e) => { state.mineSearch = e.target.value; render(); };
+    if ($('refreshMineBtn')) $('refreshMineBtn').onclick = () => loadReports(state.profile?.name);
+    mc.querySelectorAll('[data-cancel-booking]').forEach((el) => {
+      el.onclick = async () => {
+        const [date, hour, campoId] = el.dataset.cancelBooking.split('|');
+        if (!confirm(`Annullare la prenotazione del ${date} alle ${hour}:00?`)) return;
+        try {
+          await api('/api/cancel', { method: 'POST', body: JSON.stringify({ date, hour: Number(hour), campoId: Number(campoId) }) });
+          showToast('Prenotazione annullata.');
+          loadReports(state.profile?.name);
+        } catch (err) { showToast('Errore: ' + err.message); }
+      };
+    });
+    if ($('socioReportSelect')) $('socioReportSelect').onchange = (e) => loadReports(e.target.value);
+    if ($('resetMyReportBtn')) $('resetMyReportBtn').onclick = () => loadReports(state.profile?.name);
+    mc.querySelectorAll('[data-jump-socio]').forEach((el) => { el.onclick = () => loadReports(el.dataset.jumpSocio); });
+    mc.querySelectorAll('[data-rep-p]').forEach((el) => {
+      el.onclick = () => { state.reportPeriod = state.reportPeriod === el.dataset.repP ? 'all' : el.dataset.repP; render(); };
+    });
+    mc.querySelectorAll('[data-cy]').forEach((el) => { el.onclick = () => { state.reportChartYear = el.dataset.cy; render(); }; });
+    if ($('exportCsvBtn')) $('exportCsvBtn').onclick = exportCsv;
+
+    const doLogout = async () => {
+      await api('/api/logout', { method: 'POST' }).catch(() => {});
+      logoutLocal();
+      showToast('Disconnesso. Accedi con un altro profilo.');
+    };
+    if ($('logoutBtn')) $('logoutBtn').onclick = doLogout;
+    if ($('switchProfileBtn')) $('switchProfileBtn').onclick = doLogout;
+  }
+
+  $('sheetBackdrop').addEventListener('click', (e) => { if (e.target === $('sheetBackdrop')) closeSheet(); });
+  $('creditPill').addEventListener('click', () => switchTab('profile'));
+  function switchTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll('.nav-tab, .nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    render();
+  }
+  document.querySelectorAll('.nav-btn').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+
+  async function refreshCurrentView() {
+    if (!state.token) return;
+    if (state.tab === 'book' || state.tab === 'profile') {
+      await loadSchedule(state.selectedDate || state.profile?.serverDate);
+    } else if (state.tab === 'mine') {
+      await loadReports(state.profile?.name);
+    } else if (state.tab === 'reports') {
+      await loadReports(state.reportPlayer || state.profile?.name);
+    }
+    showToast('Prenotazioni aggiornate in tempo reale');
+  }
+
+  if ($('refreshNowBtn')) {
+    $('refreshNowBtn').addEventListener('click', refreshCurrentView);
+  }
+
+  $('loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = $('loginError');
+    const btn = $('loginBtn');
+    errEl.classList.add('hidden');
+    btn.disabled = true;
+    btn.textContent = 'Accesso in corso...';
+    try {
+      const username = $('usernameInput').value.trim();
+      const data = await api('/api/login', {
+        method: 'POST',
+        body: JSON.stringify({ username, password: $('passwordInput').value }),
+      });
+      state.token = data.token;
+      state.profile = data.profile;
+      state.reportPlayer = data.profile.name;
+      state.selectedDate = data.profile.serverDate;
+      state.schedule = data.todaySchedule || [];
+      markUpdated(data.updatedAt);
+      sessionStorage.setItem('ct_token', data.token);
+      saveRecentAccount(username, data.profile.name);
+      $('loginView').classList.add('hidden');
+      $('appView').classList.remove('hidden');
+      render();
+      showToast(`Benvenuto, ${data.profile.name}!`);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Accedi al pannello';
+    }
+  });
+
+  renderRecentAccountsOnLogin();
+})();

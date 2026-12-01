@@ -1,0 +1,11 @@
+{
+  "name": "ct-imperia-mobile",
+  "version": "1.0.0",
+  "description": "Interfaccia mobile moderna e report prenotazioni per Circolo Tennis Imperia",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {}
+}
