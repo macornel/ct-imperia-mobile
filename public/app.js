@@ -296,6 +296,28 @@
           </div>`;
       }).join('')}</div>`;
     } else {
+      const SURNAME_PARTICLES = new Set(['de','di','del','della','dello','degli','dei','da','dal','dalla','la','lo','le','san','sant','van','von']);
+      const extractSurname = (fullName) => {
+        const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
+        if (!parts.length) return '';
+        const cap = (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+        if (parts.length >= 2 && SURNAME_PARTICLES.has(parts[parts.length - 2].toLowerCase())) {
+          return `${cap(parts[parts.length - 2])} ${cap(parts[parts.length - 1])}`;
+        }
+        return cap(parts[parts.length - 1]);
+      };
+      const formatGridSurnames = (players, rawText) => {
+        const list = (players || []).map(extractSurname).filter(Boolean);
+        if (!list.length) return escapeHtml(rawText || 'Occ.');
+        if (list.length <= 2) {
+          return list.map((s) => `<span class="m-surname">${escapeHtml(s)}</span>`).join('');
+        }
+        // Doubles (3-4 players): group 2 per line compactly
+        const line1 = `${escapeHtml(list[0])} / ${escapeHtml(list[1])}`;
+        const line2 = list.slice(2).map(escapeHtml).join(' / ');
+        return `<span class="m-surname">${line1}</span><span class="m-surname">${line2}</span>`;
+      };
+
       const hours = Array.from({ length: 17 }, (_, i) => i + 7).filter(matchBand);
       bodyHtml = `
         <div class="matrix-wrap">
@@ -314,11 +336,10 @@
                     const s = c.slots.find((sl) => sl.hour === h);
                     if (!s) return `<td><span class="m-cell past">—</span></td>`;
                     if (s.status === 'free') return `<td><div class="m-cell free" data-book-court="${c.id}" data-book-name="${escapeHtml(c.name)}" data-book-hour="${s.hour}" data-book-time="${s.time}">Libero</div></td>`;
-                    if (s.status === 'mine') return `<td><div class="m-cell mine" data-mine-court="${c.id}" data-mine-name="${escapeHtml(c.name)}" data-mine-hour="${s.hour}" data-mine-time="${s.time}" data-mine-players="${escapeHtml(s.players.join(', '))}" data-mine-cancel="${s.cancellable ? '1' : '0'}">Tuo</div></td>`;
+                    if (s.status === 'mine') return `<td><div class="m-cell mine" data-mine-court="${c.id}" data-mine-name="${escapeHtml(c.name)}" data-mine-hour="${s.hour}" data-mine-time="${s.time}" data-mine-players="${escapeHtml(s.players.join(', '))}" data-mine-cancel="${s.cancellable ? '1' : '0'}" title="${escapeHtml(s.players.join(', '))}">${formatGridSurnames(s.players, 'Tuo')}</div></td>`;
                     if (s.status === 'school') return `<td><div class="m-cell school">Scuola</div></td>`;
                     if (s.status === 'past_free') return `<td><div class="m-cell past">—</div></td>`;
-                    const shortP = s.players[0] ? s.players[0].split(' ').pop() : 'Occ.';
-                    return `<td><div class="m-cell occupied" title="${escapeHtml(s.rawText)}">${escapeHtml(shortP)}</div></td>`;
+                    return `<td><div class="m-cell occupied" data-occ-info="${escapeHtml(c.name)} ${escapeHtml(s.time)}: ${escapeHtml(s.rawText)}" title="${escapeHtml(s.rawText)}">${formatGridSurnames(s.players, s.rawText)}</div></td>`;
                   }).join('')}
                 </tr>`).join('')}
             </tbody>
@@ -1010,6 +1031,7 @@
     mc.querySelectorAll('[data-view]').forEach((el) => { el.onclick = () => { state.viewMode = el.dataset.view; render(); }; });
     mc.querySelectorAll('[data-book-court]').forEach((el) => { el.onclick = () => openBookSheet(Number(el.dataset.bookCourt), el.dataset.bookName, Number(el.dataset.bookHour), el.dataset.bookTime); });
     mc.querySelectorAll('[data-mine-court]').forEach((el) => { el.onclick = () => openMineSlotSheet(Number(el.dataset.mineCourt), el.dataset.mineName, Number(el.dataset.mineHour), el.dataset.mineTime, el.dataset.minePlayers, el.dataset.mineCancel === '1'); });
+    mc.querySelectorAll('[data-occ-info]').forEach((el) => { el.onclick = () => showToast(el.dataset.occInfo); });
     mc.querySelectorAll('[data-mine-tab]').forEach((el) => { el.onclick = () => { state.mineFilter = el.dataset.mineTab; render(); }; });
     mc.querySelectorAll('[data-mine-yr]').forEach((el) => { el.onclick = () => { state.mineYearFilter = el.dataset.mineYr; render(); }; });
     if ($('mineSearchInput')) $('mineSearchInput').oninput = (e) => { state.mineSearch = e.target.value; render(); };

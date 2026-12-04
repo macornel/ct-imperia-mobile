@@ -589,6 +589,7 @@ html, body {
 /* Matrix Grid */
 .matrix-wrap {
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--surface);
@@ -597,20 +598,22 @@ html, body {
 .matrix-table {
   width: 100%;
   border-collapse: collapse;
-  min-width: 560px;
+  min-width: 660px;
   font-size: 12px;
 }
 
 .matrix-table th, .matrix-table td {
-  padding: 8px 6px;
+  padding: 6px 4px;
   text-align: center;
   border-bottom: 1px solid var(--border);
   border-right: 1px solid rgba(229, 221, 208, 0.5);
+  vertical-align: middle;
 }
 
 .matrix-table th {
   position: sticky;
   top: 0;
+  z-index: 2;
   background: var(--surface-alt);
   font-weight: 700;
   color: var(--ink);
@@ -618,21 +621,39 @@ html, body {
 }
 
 .matrix-hour {
+  position: sticky;
+  left: 0;
+  z-index: 1;
   font-weight: 800;
   color: var(--ink-muted);
   background: var(--bg);
-  width: 56px;
+  width: 54px;
+  min-width: 54px;
+}
+
+.matrix-table thead th.matrix-hour {
+  z-index: 3;
+  background: var(--surface-alt);
 }
 
 .m-cell {
   border-radius: 8px;
-  padding: 6px 4px;
+  padding: 5px 4px;
   font-weight: 700;
   font-size: 11px;
+  line-height: 1.22;
+}
+.m-surname {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 92px;
+  margin: 0 auto;
 }
 .m-cell.free { background: var(--forest-light); color: var(--forest); cursor: pointer; }
 .m-cell.mine { background: var(--clay); color: #fff; cursor: pointer; }
-.m-cell.occupied { background: var(--surface-alt); color: var(--ink-subtle); }
+.m-cell.occupied { background: var(--surface-alt); color: var(--ink-muted); cursor: pointer; }
 .m-cell.school { background: var(--amber-light); color: var(--amber); }
 .m-cell.past { color: var(--ink-subtle); opacity: 0.45; }
 
