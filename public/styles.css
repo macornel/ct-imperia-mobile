@@ -865,4 +865,118 @@ html, body {
   transform: translateX(-50%) translateY(0);
 }
 
+/* Meteo Imperia Widget */
+.weather-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  box-shadow: var(--shadow-sm);
+}
+
+.weather-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.weather-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.weather-ico {
+  font-size: 26px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.weather-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+
+.weather-alert {
+  margin-top: 9px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  background: var(--amber-light);
+  color: var(--amber);
+  font-size: 12px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.weather-hourly {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y;
+  scrollbar-width: none;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+}
+.weather-hourly::-webkit-scrollbar { display: none; }
+
+.w-hour-chip {
+  flex: 0 0 auto;
+  min-width: 52px;
+  padding: 6px 6px;
+  border-radius: 10px;
+  background: var(--bg);
+  text-align: center;
+  font-size: 11px;
+  line-height: 1.25;
+}
+.w-hour-chip.rainy {
+  background: var(--amber-light);
+  color: var(--amber);
+}
+.w-hour-chip .wh-t { font-weight: 800; color: var(--ink); font-size: 12px; }
+.w-hour-chip .wh-r { font-size: 10px; color: var(--ink-muted); }
+
+.date-chip .wx {
+  display: block;
+  font-size: 10.5px;
+  margin-top: 2px;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+.date-chip.active .wx { color: rgba(255, 255, 255, 0.9); }
+
+/* WhatsApp Share Button */
+.btn-wa {
+  background: #25D366;
+  color: #fff;
+  text-decoration: none;
+}
+.btn-wa-soft {
+  background: #E8F9EE;
+  color: #128C43;
+  border: 1px solid rgba(18, 140, 67, 0.22);
+  text-decoration: none;
+  padding: 6px 10px;
+  font-size: 12px;
+  border-radius: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .hidden { display: none !important; }

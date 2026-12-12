@@ -581,11 +581,98 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
+let weatherCache = { ts: 0, data: null };
+
+function fetchImperiaWeather() {
+  const now = Date.now();
+  if (weatherCache.data && now - weatherCache.ts < 20 * 60 * 1000) {
+    return Promise.resolve(weatherCache.data);
+  }
+  const q =
+    '/v1/forecast?latitude=43.8778&longitude=8.0195' +
+    '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max' +
+    '&hourly=temperature_2m,precipitation_probability,weather_code,wind_speed_10m' +
+    '&timezone=Europe%2FRome&forecast_days=14';
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: 'api.open-meteo.com',
+        port: 443,
+        path: q,
+        method: 'GET',
+        headers: { 'User-Agent': 'CTImperiaMobile/2.1' },
+        agent: ipv4Agent,
+        family: 4,
+        timeout: 10000,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          try {
+            const raw = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            const daily = {};
+            const dTimes = (raw.daily && raw.daily.time) || [];
+            dTimes.forEach((iso, i) => {
+              daily[iso] = {
+                code: raw.daily.weather_code[i],
+                tMax: Math.round(raw.daily.temperature_2m_max[i]),
+                tMin: Math.round(raw.daily.temperature_2m_min[i]),
+                rainProb: raw.daily.precipitation_probability_max[i] ?? 0,
+                windMax: Math.round(raw.daily.wind_speed_10m_max[i] ?? 0),
+              };
+            });
+            const hourly = {};
+            const hTimes = (raw.hourly && raw.hourly.time) || [];
+            hTimes.forEach((ts, i) => {
+              const iso = ts.slice(0, 10);
+              const hr = parseInt(ts.slice(11, 13), 10);
+              if (hr < 7 || hr > 23) return;
+              if (!hourly[iso]) hourly[iso] = {};
+              hourly[iso][hr] = {
+                temp: Math.round(raw.hourly.temperature_2m[i]),
+                rainProb: raw.hourly.precipitation_probability[i] ?? 0,
+                code: raw.hourly.weather_code[i],
+                wind: Math.round(raw.hourly.wind_speed_10m[i] ?? 0),
+              };
+            });
+            const out = {
+              ok: true,
+              location: 'Imperia · Porto Turistico',
+              fetchedAt: new Date().toISOString(),
+              daily,
+              hourly,
+            };
+            weatherCache = { ts: Date.now(), data: out };
+            resolve(out);
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('Weather timeout')));
+    req.end();
+  });
+}
+
 const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
   if (parsedUrl.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ ok: true, service: 'ct-imperia-mobile' }));
+    return;
+  }
+  if (req.method === 'GET' && parsedUrl.pathname === '/api/weather') {
+    try {
+      const data = await fetchImperiaWeather();
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(data));
+    } catch (err) {
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: err.message }));
+    }
     return;
   }
   if (parsedUrl.pathname.startsWith('/api/')) {

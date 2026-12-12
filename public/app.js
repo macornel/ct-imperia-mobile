@@ -34,9 +34,60 @@
     mineFilter: 'upcoming',
     mineSearch: '',
     mineYearFilter: 'all',
+    weather: null,
+    weatherLoading: false,
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function weatherMeta(code) {
+    const c = Number(code);
+    if (c === 0) return { icon: '☀️', label: 'Sereno', rainy: false };
+    if (c === 1) return { icon: '🌤️', label: 'Preval. sereno', rainy: false };
+    if (c === 2) return { icon: '⛅', label: 'Poco nuvoloso', rainy: false };
+    if (c === 3) return { icon: '☁️', label: 'Nuvoloso', rainy: false };
+    if (c === 45 || c === 48) return { icon: '🌫️', label: 'Foschia', rainy: false };
+    if ([51, 53, 55, 56, 57].includes(c)) return { icon: '🌦️', label: 'Pioviggine', rainy: true };
+    if ([61, 63, 65, 66, 67].includes(c)) return { icon: '🌧️', label: 'Pioggia', rainy: true };
+    if ([71, 73, 75, 77, 85, 86].includes(c)) return { icon: '🌨️', label: 'Neve', rainy: true };
+    if ([80, 81, 82].includes(c)) return { icon: '🌦️', label: 'Rovesci', rainy: true };
+    if ([95, 96, 99].includes(c)) return { icon: '⛈️', label: 'Temporale', rainy: true };
+    return { icon: '🌤️', label: 'Variabile', rainy: false };
+  }
+
+  async function loadWeather() {
+    if (state.weatherLoading) return;
+    state.weatherLoading = true;
+    try {
+      const res = await fetch('/api/weather');
+      const data = await res.json();
+      if (data && data.ok) {
+        state.weather = data;
+        if (state.tab === 'book' && state.profile) render();
+      }
+    } catch (_) {
+      // Silent graceful degradation if weather API unavailable
+    } finally {
+      state.weatherLoading = false;
+    }
+  }
+
+  function buildWhatsAppUrl(b) {
+    const dt = parseIsoDate(b.date);
+    const dateFmt = `${DAYS_SHORT[dt.getDay()]} ${String(dt.getDate()).padStart(2, '0')}/${String(dt.getMonth() + 1).padStart(2, '0')}/${dt.getFullYear()}`;
+    const playersStr = (b.players || []).join(', ');
+    const lines = [
+      `🎾 *Prenotazione CT Imperia*`,
+      `📅 ${dateFmt} · ore ${b.time}`,
+      `🏟️ Campo: ${b.court} (${b.gameType === 'doppio' ? 'Doppio' : 'Singolo'})`,
+      playersStr ? `👥 Giocatori: ${playersStr}` : '',
+      b.lights ? `💡 Con supplemento luci` : '',
+      `📍 Circolo Tennis Imperia · Via San Lazzaro 70`,
+    ].filter(Boolean);
+    return `https://wa.me/?text=${encodeURIComponent(lines.join('\n'))}`;
+  }
+
+  const WA_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`;
 
   function showToast(msg) {
     const el = $('toast');
@@ -225,6 +276,63 @@
   }
 
   // ---------- BOOKING TAB ----------
+  function renderWeatherCard(isoDate, matchBand) {
+    if (!state.weather) {
+      if (!state.weatherLoading) loadWeather();
+      return '';
+    }
+    const dayW = state.weather.daily && state.weather.daily[isoDate];
+    const hoursW = state.weather.hourly && state.weather.hourly[isoDate];
+    if (!dayW) return '';
+
+    const meta = weatherMeta(dayW.code);
+    const isRainRisk = meta.rainy || dayW.rainProb >= 40;
+    const isWindy = dayW.windMax >= 30;
+    const hourlyList = hoursW
+      ? Object.keys(hoursW)
+          .map(Number)
+          .sort((a, b) => a - b)
+          .filter(matchBand)
+      : [];
+
+    return `
+      <div class="weather-card">
+        <div class="weather-top">
+          <div class="weather-main">
+            <span class="weather-ico" aria-hidden="true">${meta.icon}</span>
+            <div style="min-width:0;">
+              <div style="font-size:13.5px; font-weight:800; color:var(--ink);">Imperia · ${meta.label}</div>
+              <div style="font-size:11.5px; color:var(--ink-muted);">Porto Turistico · <span class="tabular">${dayW.tMin}° / ${dayW.tMax}°C</span></div>
+            </div>
+          </div>
+          <div class="weather-metrics tabular">
+            <span title="Probabilità pioggia">💧 ${dayW.rainProb}%</span>
+            <span title="Vento massimo">💨 ${dayW.windMax} km/h</span>
+          </div>
+        </div>
+        ${isRainRisk || isWindy ? `
+          <div class="weather-alert">
+            <span>${isRainRisk ? '☔ Rischio pioggia: consigliati i campi coperti' : `💨 Vento sostenuto sul Porto (${dayW.windMax} km/h)`}</span>
+            ${isRainRisk && state.filterSurface !== 'covered' ? `<button type="button" class="pill" data-surface="covered" style="padding:4px 9px; font-size:11px; background:#fff; color:var(--amber); border-color:transparent;">Filtra Coperti</button>` : ''}
+          </div>` : ''}
+        ${hourlyList.length ? `
+          <div class="weather-hourly">
+            ${hourlyList.map((h) => {
+              const hw = hoursW[h];
+              const hm = weatherMeta(hw.code);
+              const rainyH = hm.rainy || hw.rainProb >= 40;
+              return `
+                <div class="w-hour-chip tabular ${rainyH ? 'rainy' : ''}" title="${String(h).padStart(2, '0')}:00 · ${hm.label}, ${hw.temp}°C, pioggia ${hw.rainProb}%, vento ${hw.wind} km/h">
+                  <div style="font-weight:700; color:var(--ink-muted);">${String(h).padStart(2, '0')}h</div>
+                  <div style="font-size:14px; margin:1px 0;">${hm.icon}</div>
+                  <div class="wh-t">${hw.temp}°</div>
+                  <div class="wh-r">💧${hw.rainProb}%</div>
+                </div>`;
+            }).join('')}
+          </div>` : ''}
+      </div>`;
+  }
+
   function renderBookTab() {
     const today = state.profile?.serverDate || new Date().toISOString().slice(0, 10);
     const days = Array.from({ length: 14 }, (_, i) => addDays(today, i));
@@ -232,16 +340,20 @@
       const dt = parseIsoDate(iso);
       const isActive = iso === state.selectedDate;
       const isToday = iso === today;
+      const dw = state.weather && state.weather.daily && state.weather.daily[iso];
+      const wxHtml = dw ? `<span class="wx tabular">${weatherMeta(dw.code).icon} ${dw.tMax}°</span>` : '';
       return `
         <button class="date-chip ${isActive ? 'active' : ''}" data-date="${iso}">
           <span class="dow">${isToday ? 'Oggi' : DAYS_SHORT[dt.getDay()]}</span>
           <span class="dom tabular">${dt.getDate()}</span>
           <span class="mon">${MONTHS_SHORT[dt.getMonth()]}</span>
+          ${wxHtml}
         </button>`;
     }).join('');
 
     let courts = state.schedule;
     if (state.filterSurface === 'clay') courts = courts.filter((c) => !c.name.toLowerCase().includes('strescino'));
+    if (state.filterSurface === 'covered') courts = courts.filter((c) => c.name === 'Imperia 3' || c.name === 'Imperia 4');
     if (state.filterSurface === 'synth') courts = courts.filter((c) => c.name.toLowerCase().includes('strescino'));
 
     const matchBand = (h) => {
@@ -270,12 +382,13 @@
         });
         const freeCount = c.slots.filter((s) => s.status === 'free' && matchBand(s.hour)).length;
         const isSynth = c.name.toLowerCase().includes('strescino');
+        const isCovered = c.name === 'Imperia 3' || c.name === 'Imperia 4';
         return `
           <div class="card">
             <div class="court-head">
               <div>
                 <h3 class="court-name"><span class="surface-dot ${isSynth ? 'synth' : ''}"></span>${escapeHtml(c.name)}</h3>
-                <div style="font-size:12px; color:var(--ink-muted); margin-top:2px;">${isSynth ? 'Erba sintetica · Tennis/Calcetto' : 'Terra battuta · Illuminato'}</div>
+                <div style="font-size:12px; color:var(--ink-muted); margin-top:2px;">${isSynth ? 'Erba sintetica · Tennis/Calcetto' : isCovered ? 'Terra battuta · Coperto' : 'Terra battuta · Illuminato'}</div>
               </div>
               <span class="badge ${freeCount > 0 ? 'badge-free' : 'badge-muted'} tabular">${freeCount} liberi</span>
             </div>
@@ -348,6 +461,8 @@
     }
 
     return `
+      ${renderWeatherCard(state.selectedDate, matchBand)}
+
       <div class="date-strip-wrap">
         <div class="date-strip">${dateChips}</div>
         <label class="date-picker-btn" title="Scegli un'altra data">
@@ -359,6 +474,7 @@
       <div class="filter-row">
         <button class="pill ${state.filterOnlyFree ? 'active' : ''}" data-filter-free="1">Solo liberi (${totalFree})</button>
         <button class="pill ${state.filterSurface === 'all' ? 'active' : ''}" data-surface="all">Tutti i campi</button>
+        <button class="pill ${state.filterSurface === 'covered' ? 'active' : ''}" data-surface="covered">Coperti (3–4)</button>
         <button class="pill ${state.filterSurface === 'clay' ? 'active' : ''}" data-surface="clay">Terra battuta</button>
         <button class="pill ${state.filterSurface === 'synth' ? 'active' : ''}" data-surface="synth">Strescino</button>
         <button class="pill ${state.filterBand === 'morning' ? 'active' : ''}" data-band="morning">Mattina</button>
@@ -510,29 +626,30 @@
 
   function openMineSlotSheet(campoId, courtName, hour, time, players, cancellable) {
     const playersArr = String(players || '').split(',').map((p) => p.trim()).filter(Boolean);
+    const slotBooking = {
+      date: state.selectedDate,
+      time,
+      hour,
+      court: courtName,
+      gameType: playersArr.length >= 3 ? 'doppio' : 'singolo',
+      players: playersArr,
+      lights: false,
+    };
+    const waUrl = buildWhatsAppUrl(slotBooking);
     openSheet(`
       <div class="sheet-handle"></div>
       <span class="badge badge-clay">La tua prenotazione</span>
       <h3 style="margin:8px 0 4px; font-family:'Fraunces',serif; font-size:21px;">${escapeHtml(courtName)} · ${time}</h3>
       <div style="font-size:13.5px; color:var(--ink-muted); margin-bottom:14px;">${state.selectedDate.split('-').reverse().join('/')} · ${escapeHtml(players)}</div>
-      <button id="openCalFromSlotBtn" class="btn btn-primary" style="margin-bottom:10px;">+ Aggiungi a Calendario (Google / iCal / Outlook)</button>
+      <button id="openCalFromSlotBtn" class="btn btn-primary" style="margin-bottom:8px;">+ Aggiungi a Calendario (Google / iCal / Outlook)</button>
+      <a href="${waUrl}" target="_blank" rel="noopener" class="btn btn-wa" style="width:100%; margin-bottom:10px;">${WA_ICON_SVG}<span>Condividi su WhatsApp</span></a>
       <div style="display:flex; gap:10px;">
         ${cancellable ? `<button id="doCancelBtn" class="btn btn-clay" style="background:var(--danger);">Annulla prenotazione</button>` : ''}
         <button id="closeMineBtn" class="btn btn-ghost" style="width:100%;">Chiudi</button>
       </div>
     `);
     $('closeMineBtn').onclick = closeSheet;
-    $('openCalFromSlotBtn').onclick = () => {
-      openCalendarSheet({
-        date: state.selectedDate,
-        time,
-        hour,
-        court: courtName,
-        gameType: playersArr.length >= 3 ? 'doppio' : 'singolo',
-        players: playersArr,
-        lights: false,
-      });
-    };
+    $('openCalFromSlotBtn').onclick = () => openCalendarSheet(slotBooking);
     if ($('doCancelBtn')) {
       $('doCancelBtn').onclick = async () => {
         $('doCancelBtn').disabled = true;
@@ -612,6 +729,7 @@
                 </div>
               </div>
               <div style="display:flex; flex-direction:column; gap:6px; align-items:flex-end; flex-shrink:0;">
+                ${!isPast ? `<a href="${buildWhatsAppUrl(b)}" target="_blank" rel="noopener" class="btn-wa-soft" title="Condividi su WhatsApp">${WA_ICON_SVG}<span>WhatsApp</span></a>` : ''}
                 ${!isPast ? `<button class="btn btn-ghost" style="padding:7px 10px; font-size:12px; border-radius:10px; color:var(--forest);" data-cal-booking="${escapeHtml(JSON.stringify({ date: b.date, time: b.time, hour: b.hour, court: b.court, gameType: b.gameType, players: b.players, lights: b.lights }))}">+ Calendario</button>` : ''}
                 ${b.cancellable ? `<button class="btn btn-danger-soft" data-cancel-booking="${b.date}|${b.hour}|${b.campoId}">Annulla</button>` : ''}
               </div>
@@ -820,6 +938,7 @@
               </div>
               <div style="display:flex; flex-direction:column; gap:6px; align-items:flex-end; flex-shrink:0;">
                 <span class="badge ${isPast ? 'badge-muted' : 'badge-free'} tabular">${fmtEuro(b.estimatedCost)}</span>
+                ${!isPast ? `<a href="${buildWhatsAppUrl(b)}" target="_blank" rel="noopener" class="btn-wa-soft" title="Condividi su WhatsApp">${WA_ICON_SVG}<span>WhatsApp</span></a>` : ''}
                 ${!isPast ? `<button class="btn btn-ghost" style="padding:6px 10px; font-size:12px; border-radius:10px; color:var(--forest);" data-cal-booking="${escapeHtml(JSON.stringify({ date: b.date, time: b.time, hour: b.hour, court: b.court, gameType: b.gameType, players: b.players, lights: b.lights }))}">+ Calendario</button>` : ''}
               </div>
             </div>`;
@@ -1090,7 +1209,10 @@
   async function refreshCurrentView() {
     if (!state.token) return;
     if (state.tab === 'book' || state.tab === 'profile') {
-      await loadSchedule(state.selectedDate || state.profile?.serverDate);
+      await Promise.all([
+        loadSchedule(state.selectedDate || state.profile?.serverDate),
+        loadWeather(),
+      ]);
     } else if (state.tab === 'mine') {
       await loadReports(state.profile?.name);
     } else if (state.tab === 'reports') {
@@ -1127,6 +1249,7 @@
       $('loginView').classList.add('hidden');
       $('appView').classList.remove('hidden');
       render();
+      loadWeather();
       showToast(`Benvenuto, ${data.profile.name}!`);
     } catch (err) {
       errEl.textContent = err.message;
