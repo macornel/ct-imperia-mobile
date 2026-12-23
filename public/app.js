@@ -36,6 +36,8 @@
     mineYearFilter: 'all',
     weather: null,
     weatherLoading: false,
+    scores: {},
+    persistentStorage: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -152,6 +154,8 @@
     state.reportPlayer = '';
     state.bookings = [];
     state.myBookings = [];
+    state.scores = {};
+    state.persistentStorage = false;
     sessionStorage.removeItem('ct_token');
     $('appView').classList.add('hidden');
     $('loginView').classList.remove('hidden');
@@ -248,6 +252,15 @@
     return state.members;
   }
 
+  async function loadScores() {
+    if (!state.token) return;
+    try {
+      const data = await api('/api/scores');
+      state.scores = data.scores || {};
+      state.persistentStorage = Boolean(data.persistentStorage);
+    } catch (_) {}
+  }
+
   async function loadReports(player = state.reportPlayer || state.profile?.name) {
     state.reportPlayer = player;
     state.loadingReports = true;
@@ -255,7 +268,7 @@
     render();
     try {
       const url = `/api/reports?from=${encodeURIComponent(state.reportRange.from)}&to=${encodeURIComponent(state.reportRange.to)}&player=${encodeURIComponent(player)}`;
-      const data = await api(url);
+      const [data] = await Promise.all([api(url), loadScores()]);
       state.bookings = data.bookings || [];
       if (player === state.profile?.name) {
         state.myBookings = data.bookings || [];
@@ -670,6 +683,240 @@
     }
   }
 
+  // ---------- PERSONAL MATCH SCORES & NOTES ----------
+  function getMatchKey(b) {
+    return `${b.date}|${Number(b.hour)}|${Number(b.campoId)}`;
+  }
+
+  function getScoreEntry(b) {
+    return (state.scores && state.scores[getMatchKey(b)]) || null;
+  }
+
+  function parseScoreString(scoreStr) {
+    const raw = String(scoreStr || '').trim();
+    const parsedSets = [];
+    const re = /(\d{1,2})\s*[-/:]\s*(\d{1,2})(?:\(\d+\))?/g;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      parsedSets.push({ me: parseInt(m[1], 10), opp: parseInt(m[2], 10) });
+    }
+    let setsWon = 0;
+    let setsLost = 0;
+    let gamesWon = 0;
+    let gamesLost = 0;
+    parsedSets.forEach((s) => {
+      if (s.me > s.opp) setsWon += 1;
+      else if (s.opp > s.me) setsLost += 1;
+      // Super tie-break (es. 10-8) counts as 1 set; count games for standard sets <= 7
+      if (s.me <= 7 && s.opp <= 7) {
+        gamesWon += s.me;
+        gamesLost += s.opp;
+      }
+    });
+    let suggestedOutcome = '';
+    if (setsWon > setsLost) suggestedOutcome = 'win';
+    else if (setsLost > setsWon) suggestedOutcome = 'loss';
+    else if (setsWon > 0 && setsWon === setsLost) suggestedOutcome = 'draw';
+    return { parsedSets, setsWon, setsLost, gamesWon, gamesLost, suggestedOutcome };
+  }
+
+  function outcomeMeta(outcome) {
+    if (outcome === 'win') return { label: 'Vinta', short: 'V', icon: '🏆', cls: 'win' };
+    if (outcome === 'loss') return { label: 'Persa', short: 'S', icon: '✕', cls: 'loss' };
+    if (outcome === 'draw') return { label: 'Sosp. / Pari', short: 'P', icon: '⏸', cls: 'draw' };
+    return { label: 'Punteggio', short: '', icon: '🎾', cls: 'neutral' };
+  }
+
+  function renderScoreSummaryHtml(entry) {
+    if (!entry || (!entry.score && !entry.outcome && !entry.notes)) return '';
+    const om = outcomeMeta(entry.outcome);
+    const badgeText = entry.score
+      ? `${entry.outcome ? `${om.short} · ` : ''}${entry.score}`
+      : om.label;
+    return `
+      ${(entry.score || entry.outcome) ? `
+        <div style="margin-top:6px;">
+          <span class="score-badge ${om.cls} tabular">${om.icon} ${escapeHtml(badgeText)}</span>
+        </div>` : ''}
+      ${entry.notes ? `<div class="score-note-preview">📝 ${escapeHtml(entry.notes)}</div>` : ''}
+    `;
+  }
+
+  function bookingScorePayload(b) {
+    return escapeHtml(JSON.stringify({
+      date: b.date,
+      time: b.time,
+      hour: b.hour,
+      campoId: b.campoId,
+      court: b.court,
+      gameType: b.gameType,
+      players: b.players || [],
+      partners: b.partners || [],
+    }));
+  }
+
+  function openScoreSheet(b) {
+    const key = getMatchKey(b);
+    const existing = state.scores[key] || { score: '', outcome: '', notes: '' };
+    const parsed = parseScoreString(existing.score);
+    const s1 = parsed.parsedSets[0] || { me: '', opp: '' };
+    const s2 = parsed.parsedSets[1] || { me: '', opp: '' };
+    const s3 = parsed.parsedSets[2] || { me: '', opp: '' };
+    const dt = parseIsoDate(b.date);
+    const dateNice = `${DAYS_SHORT[dt.getDay()]} ${dt.getDate()} ${MONTHS_IT[dt.getMonth()]} ${dt.getFullYear()}`;
+    const hasExisting = Boolean(existing.score || existing.outcome || existing.notes);
+
+    let selectedOutcome = existing.outcome || '';
+    let manualOutcome = Boolean(existing.outcome);
+
+    openSheet(`
+      <div class="sheet-handle"></div>
+      <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:12px;">
+        <div>
+          <span class="badge badge-free">Punteggio personale</span>
+          <h3 style="margin:6px 0 2px; font-family:'Fraunces',serif; font-size:20px;">${escapeHtml(b.court)} · ${escapeHtml(b.time)}</h3>
+          <div style="font-size:13px; color:var(--ink-muted);">${dateNice} · ${escapeHtml((b.partners && b.partners.length ? b.partners : b.players || []).join(', '))}</div>
+        </div>
+        <button id="closeScoreSheetBtn" class="btn btn-ghost" style="padding:7px 11px; border-radius:10px; font-size:13px;">Chiudi</button>
+      </div>
+
+      <div style="font-size:12px; font-weight:700; color:var(--ink-muted); margin-bottom:6px;">Set rapidi (Tu – Avversario)</div>
+      <div class="score-sets-grid">
+        <div class="score-set-box">
+          <div class="score-set-label">Set 1</div>
+          <div class="score-set-pair">
+            <input id="s1Me" class="score-set-input tabular" type="text" inputmode="numeric" maxlength="2" placeholder="6" value="${s1.me !== '' ? s1.me : ''}" />
+            <span style="font-weight:800; color:var(--ink-subtle);">-</span>
+            <input id="s1Opp" class="score-set-input tabular" type="text" inputmode="numeric" maxlength="2" placeholder="4" value="${s1.opp !== '' ? s1.opp : ''}" />
+          </div>
+        </div>
+        <div class="score-set-box">
+          <div class="score-set-label">Set 2</div>
+          <div class="score-set-pair">
+            <input id="s2Me" class="score-set-input tabular" type="text" inputmode="numeric" maxlength="2" placeholder="6" value="${s2.me !== '' ? s2.me : ''}" />
+            <span style="font-weight:800; color:var(--ink-subtle);">-</span>
+            <input id="s2Opp" class="score-set-input tabular" type="text" inputmode="numeric" maxlength="2" placeholder="3" value="${s2.opp !== '' ? s2.opp : ''}" />
+          </div>
+        </div>
+        <div class="score-set-box">
+          <div class="score-set-label">Set 3 / TB</div>
+          <div class="score-set-pair">
+            <input id="s3Me" class="score-set-input tabular" type="text" inputmode="numeric" maxlength="2" placeholder="" value="${s3.me !== '' ? s3.me : ''}" />
+            <span style="font-weight:800; color:var(--ink-subtle);">-</span>
+            <input id="s3Opp" class="score-set-input tabular" type="text" inputmode="numeric" maxlength="2" placeholder="" value="${s3.opp !== '' ? s3.opp : ''}" />
+          </div>
+        </div>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label for="scoreTextInput" style="display:block; font-size:12px; font-weight:700; color:var(--ink-muted); margin-bottom:5px;">Punteggio completo</label>
+        <input id="scoreTextInput" class="field-input tabular" type="text" maxlength="60" placeholder="es. 6-4 6-3 oppure 6-4 4-6 10-8" value="${escapeHtml(existing.score)}" />
+      </div>
+
+      <div style="font-size:12px; font-weight:700; color:var(--ink-muted); margin-bottom:6px;">Esito</div>
+      <div class="outcome-grid">
+        <button type="button" class="outcome-btn" data-outcome-val="win">🏆 Vinta</button>
+        <button type="button" class="outcome-btn" data-outcome-val="loss">✕ Persa</button>
+        <button type="button" class="outcome-btn" data-outcome-val="draw">⏸ Pari / Sosp.</button>
+      </div>
+
+      <div style="margin-bottom:14px;">
+        <label for="scoreNotesInput" style="display:block; font-size:12px; font-weight:700; color:var(--ink-muted); margin-bottom:5px;">Note personali (facoltative)</label>
+        <textarea id="scoreNotesInput" class="field-textarea" maxlength="500" placeholder="Es. campo pesante, ottimo servizio, tie-break combattuto...">${escapeHtml(existing.notes)}</textarea>
+      </div>
+
+      <div style="display:flex; gap:10px;">
+        <button id="saveScoreBtn" type="button" class="btn btn-primary" style="flex:1;">Salva risultato</button>
+        ${hasExisting ? `<button id="deleteScoreBtn" type="button" class="btn btn-danger-soft" style="padding:11px 14px;">Elimina</button>` : ''}
+      </div>
+    `);
+
+    const updateOutcomeButtons = () => {
+      document.querySelectorAll('[data-outcome-val]').forEach((btn) => {
+        const v = btn.dataset.outcomeVal;
+        btn.classList.remove('active-win', 'active-loss', 'active-draw');
+        if (v === selectedOutcome) btn.classList.add(`active-${v}`);
+      });
+    };
+    updateOutcomeButtons();
+
+    document.querySelectorAll('[data-outcome-val]').forEach((btn) => {
+      btn.onclick = () => {
+        const v = btn.dataset.outcomeVal;
+        selectedOutcome = selectedOutcome === v ? '' : v;
+        manualOutcome = true;
+        updateOutcomeButtons();
+      };
+    });
+
+    const syncFromSetInputs = () => {
+      const pairs = [
+        [$('s1Me').value.replace(/\D/g, ''), $('s1Opp').value.replace(/\D/g, '')],
+        [$('s2Me').value.replace(/\D/g, ''), $('s2Opp').value.replace(/\D/g, '')],
+        [$('s3Me').value.replace(/\D/g, ''), $('s3Opp').value.replace(/\D/g, '')],
+      ].filter(([a, c]) => a !== '' && c !== '');
+      const text = pairs.map(([a, c]) => `${a}-${c}`).join(' ');
+      $('scoreTextInput').value = text;
+      if (!manualOutcome) {
+        selectedOutcome = parseScoreString(text).suggestedOutcome;
+        updateOutcomeButtons();
+      }
+    };
+
+    ['s1Me', 's1Opp', 's2Me', 's2Opp', 's3Me', 's3Opp'].forEach((id) => {
+      const el = $(id);
+      if (el) el.oninput = syncFromSetInputs;
+    });
+
+    $('scoreTextInput').oninput = () => {
+      if (!manualOutcome) {
+        selectedOutcome = parseScoreString($('scoreTextInput').value).suggestedOutcome;
+        updateOutcomeButtons();
+      }
+    };
+
+    $('closeScoreSheetBtn').onclick = closeSheet;
+
+    $('saveScoreBtn').onclick = async () => {
+      const score = $('scoreTextInput').value.trim();
+      const notes = $('scoreNotesInput').value.trim();
+      const outcome = selectedOutcome || (score ? parseScoreString(score).suggestedOutcome : '');
+      $('saveScoreBtn').disabled = true;
+      $('saveScoreBtn').textContent = 'Salvataggio...';
+      try {
+        const resp = await api('/api/scores', {
+          method: 'PUT',
+          body: JSON.stringify({ key, score, outcome, notes }),
+        });
+        state.scores = resp.scores || state.scores;
+        closeSheet();
+        render();
+        showToast(score || notes || outcome ? 'Punteggio salvato!' : 'Punteggio rimosso.');
+      } catch (err) {
+        $('saveScoreBtn').disabled = false;
+        $('saveScoreBtn').textContent = 'Salva risultato';
+        showToast('Errore: ' + err.message);
+      }
+    };
+
+    if ($('deleteScoreBtn')) {
+      $('deleteScoreBtn').onclick = async () => {
+        if (!confirm('Eliminare il punteggio e le note di questa partita?')) return;
+        $('deleteScoreBtn').disabled = true;
+        try {
+          const resp = await api(`/api/scores?key=${encodeURIComponent(key)}`, { method: 'DELETE' });
+          state.scores = resp.scores || {};
+          closeSheet();
+          render();
+          showToast('Punteggio eliminato.');
+        } catch (err) {
+          $('deleteScoreBtn').disabled = false;
+          showToast('Errore: ' + err.message);
+        }
+      };
+    }
+  }
+
   // ---------- MY BOOKINGS TAB ----------
   function renderMineTab() {
     if (!state.reportsLoaded && !state.loadingReports) {
@@ -688,7 +935,13 @@
       if (state.mineFilter === 'past' && state.mineYearFilter !== 'all' && !b.date.startsWith(state.mineYearFilter)) return false;
       if (!state.mineSearch.trim()) return true;
       const q = state.mineSearch.toLowerCase();
-      return b.court.toLowerCase().includes(q) || b.players.join(' ').toLowerCase().includes(q) || b.date.includes(q);
+      const sc = getScoreEntry(b);
+      return (
+        b.court.toLowerCase().includes(q) ||
+        b.players.join(' ').toLowerCase().includes(q) ||
+        b.date.includes(q) ||
+        (sc && ((sc.score || '').toLowerCase().includes(q) || (sc.notes || '').toLowerCase().includes(q)))
+      );
     });
 
     return `
@@ -705,12 +958,15 @@
           </div>` : `<button id="refreshMineBtn" class="btn btn-ghost" style="padding:7px 12px; font-size:12.5px;">Aggiorna</button>`}
       </div>
 
-      <input id="mineSearchInput" class="field-input" type="search" value="${escapeHtml(state.mineSearch)}" placeholder="Filtra per compagno, campo o data..." style="margin-bottom:12px;" />
+      <input id="mineSearchInput" class="field-input" type="search" value="${escapeHtml(state.mineSearch)}" placeholder="Filtra per compagno, campo, data o note..." style="margin-bottom:12px;" />
 
       <div class="card">
         ${list.length ? list.map((b) => {
           const dt = parseIsoDate(b.date);
           const isPast = b.date < today;
+          const canScore = b.date <= today;
+          const sc = getScoreEntry(b);
+          const hasScore = Boolean(sc && (sc.score || sc.outcome || sc.notes));
           return `
             <div class="booking-item">
               <div style="display:flex; gap:12px; min-width:0;">
@@ -726,11 +982,13 @@
                     ${b.lights ? `<span class="badge badge-amber">Luci</span>` : ''}
                     <span class="badge badge-free tabular">${fmtEuro(b.estimatedCost)}</span>
                   </div>
+                  ${renderScoreSummaryHtml(sc)}
                 </div>
               </div>
               <div style="display:flex; flex-direction:column; gap:6px; align-items:flex-end; flex-shrink:0;">
                 ${!isPast ? `<a href="${buildWhatsAppUrl(b)}" target="_blank" rel="noopener" class="btn-wa-soft" title="Condividi su WhatsApp">${WA_ICON_SVG}<span>WhatsApp</span></a>` : ''}
                 ${!isPast ? `<button class="btn btn-ghost" style="padding:7px 10px; font-size:12px; border-radius:10px; color:var(--forest);" data-cal-booking="${escapeHtml(JSON.stringify({ date: b.date, time: b.time, hour: b.hour, court: b.court, gameType: b.gameType, players: b.players, lights: b.lights }))}">+ Calendario</button>` : ''}
+                ${canScore ? `<button type="button" class="btn-score-soft ${hasScore ? 'has-score' : ''}" data-score-booking="${bookingScorePayload(b)}">${hasScore ? '✏️ Punteggio' : '+ Punteggio'}</button>` : ''}
                 ${b.cancellable ? `<button class="btn btn-danger-soft" data-cancel-booking="${b.date}|${b.hour}|${b.campoId}">Annulla</button>` : ''}
               </div>
             </div>`;
@@ -795,6 +1053,161 @@
     const maxMonthCount = Math.max(1, ...chartMonths.map((m) => byMonth[m].count));
     const maxHeat = Math.max(1, ...Object.values(heat).flat());
 
+    const isMyReport = state.reportPlayer === state.profile?.name;
+
+    // Personal score & result statistics (only shown for logged-in user's own report)
+    let scoreStatsHtml = '';
+    if (isMyReport) {
+      let scoredCount = 0;
+      let wins = 0;
+      let losses = 0;
+      let draws = 0;
+      let setsWon = 0;
+      let setsLost = 0;
+      let gamesWon = 0;
+      let gamesLost = 0;
+      let curStreakType = '';
+      let curStreak = 0;
+      let bestWinStreak = 0;
+      let runningWin = 0;
+      const byType = { singolo: { w: 0, l: 0, d: 0 }, doppio: { w: 0, l: 0, d: 0 } };
+      const bySurface = { clay: { w: 0, l: 0, d: 0 }, synth: { w: 0, l: 0, d: 0 } };
+      const h2h = {};
+
+      filtered.forEach((b) => {
+        const sc = getScoreEntry(b);
+        if (!sc || (!sc.score && !sc.outcome && !sc.notes)) return;
+        scoredCount += 1;
+        const parsed = parseScoreString(sc.score);
+        setsWon += parsed.setsWon;
+        setsLost += parsed.setsLost;
+        gamesWon += parsed.gamesWon;
+        gamesLost += parsed.gamesLost;
+
+        const out = sc.outcome || parsed.suggestedOutcome;
+        const surf = b.court.toLowerCase().includes('strescino') ? 'synth' : 'clay';
+        const gt = b.gameType === 'doppio' ? 'doppio' : 'singolo';
+
+        if (out === 'win') {
+          wins += 1;
+          byType[gt].w += 1;
+          bySurface[surf].w += 1;
+          runningWin += 1;
+          if (runningWin > bestWinStreak) bestWinStreak = runningWin;
+          curStreak = curStreakType === 'win' ? curStreak + 1 : 1;
+          curStreakType = 'win';
+        } else if (out === 'loss') {
+          losses += 1;
+          byType[gt].l += 1;
+          bySurface[surf].l += 1;
+          runningWin = 0;
+          curStreak = curStreakType === 'loss' ? curStreak + 1 : 1;
+          curStreakType = 'loss';
+        } else if (out === 'draw') {
+          draws += 1;
+          byType[gt].d += 1;
+          bySurface[surf].d += 1;
+        }
+
+        if (out === 'win' || out === 'loss' || out === 'draw') {
+          (b.partners || []).forEach((p) => {
+            if (!h2h[p]) h2h[p] = { w: 0, l: 0, d: 0, total: 0 };
+            h2h[p].total += 1;
+            if (out === 'win') h2h[p].w += 1;
+            else if (out === 'loss') h2h[p].l += 1;
+            else h2h[p].d += 1;
+          });
+        }
+      });
+
+      const decided = wins + losses;
+      const totalWithOutcome = wins + losses + draws;
+      const winPct = decided ? Math.round((wins / decided) * 100) : null;
+      const wBarPct = totalWithOutcome ? (wins / totalWithOutcome) * 100 : 0;
+      const dBarPct = totalWithOutcome ? (draws / totalWithOutcome) * 100 : 0;
+      const lBarPct = totalWithOutcome ? (losses / totalWithOutcome) * 100 : 0;
+      const h2hList = Object.entries(h2h)
+        .sort((a, b) => b[1].total - a[1].total || b[1].w - a[1].w)
+        .slice(0, 6);
+
+      if (scoredCount > 0) {
+        scoreStatsHtml = `
+          <div class="card" style="margin-bottom:12px;">
+            <div class="section-title">
+              <span>Statistiche Risultati (Personali)</span>
+              <span class="badge badge-free tabular">${scoredCount} ${scoredCount === 1 ? 'partita' : 'partite'}</span>
+            </div>
+            ${totalWithOutcome > 0 ? `
+              <div style="display:flex; justify-content:space-between; font-size:13px; font-weight:800;">
+                <span style="color:var(--forest);">🏆 ${wins} ${wins === 1 ? 'Vinta' : 'Vinte'}</span>
+                ${draws ? `<span style="color:var(--amber);">⏸ ${draws} Pari/Sosp.</span>` : ''}
+                <span style="color:var(--danger);">✕ ${losses} ${losses === 1 ? 'Persa' : 'Perse'}</span>
+              </div>
+              <div class="wl-bar">
+                <div class="wl-seg-win" style="width:${wBarPct.toFixed(1)}%;"></div>
+                <div class="wl-seg-draw" style="width:${dBarPct.toFixed(1)}%;"></div>
+                <div class="wl-seg-loss" style="width:${lBarPct.toFixed(1)}%;"></div>
+              </div>
+            ` : ''}
+            <div class="score-mini-grid">
+              <div class="score-mini-box">
+                <div class="lbl">% Vittorie</div>
+                <div class="val tabular">${winPct !== null ? `${winPct}%` : '—'}</div>
+                <div class="sub tabular">${wins}V – ${losses}S${draws ? ` – ${draws}P` : ''}</div>
+              </div>
+              <div class="score-mini-box">
+                <div class="lbl">Set V / P</div>
+                <div class="val tabular">${setsWon + setsLost ? `${setsWon} – ${setsLost}` : '—'}</div>
+                <div class="sub tabular">${setsWon + setsLost ? `${Math.round((setsWon / (setsWon + setsLost)) * 100)}% set vinti` : 'Nessun set'}</div>
+              </div>
+              <div class="score-mini-box">
+                <div class="lbl">Game V / P</div>
+                <div class="val tabular">${gamesWon + gamesLost ? `${gamesWon} – ${gamesLost}` : '—'}</div>
+                <div class="sub tabular">${gamesWon + gamesLost ? `Diff ${gamesWon - gamesLost >= 0 ? '+' : ''}${gamesWon - gamesLost}` : 'Nessun game'}</div>
+              </div>
+              <div class="score-mini-box">
+                <div class="lbl">Striscia</div>
+                <div class="val tabular">${curStreak ? `${curStreak}${curStreakType === 'win' ? 'V' : 'S'}` : '—'}</div>
+                <div class="sub tabular">Record: ${bestWinStreak}V di fila</div>
+              </div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:${h2hList.length ? '12px' : '0'};">
+              ${(byType.singolo.w + byType.singolo.l + byType.singolo.d) ? `<span class="badge badge-muted tabular">Singolo: ${byType.singolo.w}V–${byType.singolo.l}S</span>` : ''}
+              ${(byType.doppio.w + byType.doppio.l + byType.doppio.d) ? `<span class="badge badge-muted tabular">Doppio: ${byType.doppio.w}V–${byType.doppio.l}S</span>` : ''}
+              ${(bySurface.clay.w + bySurface.clay.l + bySurface.clay.d) ? `<span class="badge badge-clay tabular">Terra: ${bySurface.clay.w}V–${bySurface.clay.l}S</span>` : ''}
+              ${(bySurface.synth.w + bySurface.synth.l + bySurface.synth.d) ? `<span class="badge badge-free tabular">Sintetico: ${bySurface.synth.w}V–${bySurface.synth.l}S</span>` : ''}
+            </div>
+            ${h2hList.length ? `
+              <div style="border-top:1px solid var(--border); padding-top:10px;">
+                <div style="font-size:12px; font-weight:800; color:var(--ink-muted); margin-bottom:4px;">Bilancio per giocatore (nel periodo)</div>
+                ${h2hList.map(([name, rec]) => {
+                  const dec = rec.w + rec.l;
+                  const pct = dec ? Math.round((rec.w / dec) * 100) : null;
+                  const cls = rec.w > rec.l ? 'win' : rec.l > rec.w ? 'loss' : 'neutral';
+                  return `
+                    <div class="h2h-row">
+                      <span style="font-weight:700; color:var(--ink);">${escapeHtml(name)}</span>
+                      <span class="score-badge ${cls} tabular">${rec.w}V – ${rec.l}S${rec.d ? ` – ${rec.d}P` : ''}${pct !== null ? ` (${pct}%)` : ''}</span>
+                    </div>`;
+                }).join('')}
+              </div>` : ''}
+          </div>
+        `;
+      } else {
+        scoreStatsHtml = `
+          <div class="card" style="margin-bottom:12px; padding:13px 15px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+              <div>
+                <div style="font-weight:800; font-size:14px;">Statistiche Risultati (Personali)</div>
+                <div style="font-size:12.5px; color:var(--ink-muted); margin-top:2px;">Inserisci i punteggi delle tue partite passate per vedere % vittorie, set, game e bilanci per avversario.</div>
+              </div>
+              <span class="badge badge-muted">0 inseriti</span>
+            </div>
+          </div>
+        `;
+      }
+    }
+
     // Build socio selector options
     const pSearch = state.reportPlayerSearch.trim().toLowerCase();
     const topSoci = state.playersDirectory.filter((p) => !pSearch || p.name.toLowerCase().includes(pSearch)).slice(0, 80);
@@ -847,6 +1260,8 @@
           <div class="kpi-sub">${topPartner ? `${topPartner[1]} partite insieme` : 'Nessun dato'}</div>
         </div>
       </div>
+
+      ${scoreStatsHtml}
 
       <div class="card" style="margin-bottom:12px;">
         <div class="section-title">
@@ -924,6 +1339,9 @@
         ${filtered.length ? (state.reportPeriod === 'upcoming' || state.reportPeriod === 'future' ? filtered : filtered.slice().reverse()).slice(0, 30).map((b) => {
           const dt = parseIsoDate(b.date);
           const isPast = b.date < today;
+          const canScore = isMyReport && b.date <= today;
+          const sc = isMyReport ? getScoreEntry(b) : null;
+          const hasScore = Boolean(sc && (sc.score || sc.outcome || sc.notes));
           return `
             <div class="booking-item">
               <div style="display:flex; gap:12px; min-width:0;">
@@ -934,12 +1352,14 @@
                 <div style="min-width:0;">
                   <div style="font-weight:800; font-size:14.5px;">${escapeHtml(b.court)} · <span class="tabular">${b.time}</span></div>
                   <div style="font-size:12.5px; color:var(--ink-muted); margin-top:2px;">${escapeHtml(b.players.join(', '))}</div>
+                  ${isMyReport ? renderScoreSummaryHtml(sc) : ''}
                 </div>
               </div>
               <div style="display:flex; flex-direction:column; gap:6px; align-items:flex-end; flex-shrink:0;">
                 <span class="badge ${isPast ? 'badge-muted' : 'badge-free'} tabular">${fmtEuro(b.estimatedCost)}</span>
                 ${!isPast ? `<a href="${buildWhatsAppUrl(b)}" target="_blank" rel="noopener" class="btn-wa-soft" title="Condividi su WhatsApp">${WA_ICON_SVG}<span>WhatsApp</span></a>` : ''}
                 ${!isPast ? `<button class="btn btn-ghost" style="padding:6px 10px; font-size:12px; border-radius:10px; color:var(--forest);" data-cal-booking="${escapeHtml(JSON.stringify({ date: b.date, time: b.time, hour: b.hour, court: b.court, gameType: b.gameType, players: b.players, lights: b.lights }))}">+ Calendario</button>` : ''}
+                ${canScore ? `<button type="button" class="btn-score-soft ${hasScore ? 'has-score' : ''}" data-score-booking="${bookingScorePayload(b)}">${hasScore ? '✏️ Punteggio' : '+ Punteggio'}</button>` : ''}
               </div>
             </div>`;
         }).join('') : `<div style="color:var(--ink-subtle); font-size:13px;">Nessuna prenotazione nel periodo selezionato.</div>`}
@@ -1117,8 +1537,19 @@
   }
 
   function exportCsv() {
-    const header = ['Data', 'Ora', 'Campo', 'Tipo', 'Giocatori', 'Luci', 'CostoStimatoEUR'];
-    const rows = state.bookings.map((b) => [b.date, b.time, b.court, b.gameType, `"${b.players.join(', ')}"`, b.lights ? 'Si' : 'No', b.estimatedCost.toFixed(2)]);
+    const isMy = state.reportPlayer === state.profile?.name;
+    const csvCell = (v) => `"${String(v || '').replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`;
+    const header = isMy
+      ? ['Data', 'Ora', 'Campo', 'Tipo', 'Giocatori', 'Luci', 'CostoStimatoEUR', 'Esito', 'Punteggio', 'Note']
+      : ['Data', 'Ora', 'Campo', 'Tipo', 'Giocatori', 'Luci', 'CostoStimatoEUR'];
+    const rows = state.bookings.map((b) => {
+      const base = [b.date, b.time, b.court, b.gameType, csvCell(b.players.join(', ')), b.lights ? 'Si' : 'No', b.estimatedCost.toFixed(2)];
+      if (!isMy) return base;
+      const sc = getScoreEntry(b);
+      const out = sc ? (sc.outcome || parseScoreString(sc.score).suggestedOutcome) : '';
+      const outLabel = out ? outcomeMeta(out).label : '';
+      return [...base, csvCell(outLabel), csvCell(sc ? sc.score : ''), csvCell(sc ? sc.notes : '')];
+    });
     const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
@@ -1158,6 +1589,11 @@
     mc.querySelectorAll('[data-cal-booking]').forEach((el) => {
       el.onclick = () => {
         try { openCalendarSheet(JSON.parse(el.dataset.calBooking)); } catch (_) {}
+      };
+    });
+    mc.querySelectorAll('[data-score-booking]').forEach((el) => {
+      el.onclick = () => {
+        try { openScoreSheet(JSON.parse(el.dataset.scoreBooking)); } catch (_) {}
       };
     });
     if ($('exportAllFutureIcsBtn')) {
@@ -1243,6 +1679,8 @@
       state.reportPlayer = data.profile.name;
       state.selectedDate = data.profile.serverDate;
       state.schedule = data.todaySchedule || [];
+      state.scores = data.scores || {};
+      state.persistentStorage = Boolean(data.persistentStorage);
       markUpdated(data.updatedAt);
       sessionStorage.setItem('ct_token', data.token);
       saveRecentAccount(username, data.profile.name);

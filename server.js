@@ -7,8 +7,57 @@ const { URL } = require('url');
 
 const PORT = process.env.PORT || 3000;
 const BASE_HOST = 'www.ctimperia.it';
-const CACHE_DIR = path.join(__dirname, '.cache');
+
+function resolveDataDir() {
+  const candidates = [
+    process.env.RAILWAY_VOLUME_MOUNT_PATH,
+    process.env.DATA_DIR,
+    fs.existsSync('/data') ? '/data' : null,
+    __dirname,
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.accessSync(dir, fs.constants.W_OK);
+      return dir;
+    } catch (_) {}
+  }
+  return __dirname;
+}
+
+const DATA_DIR = resolveDataDir();
+const IS_PERSISTENT_VOLUME = DATA_DIR !== __dirname;
+const CACHE_DIR = path.join(DATA_DIR, '.cache');
+const SCORES_DIR = path.join(DATA_DIR, 'scores');
 if (!fs.existsSync(CACHE_DIR)) fs.mkdirSync(CACHE_DIR, { recursive: true });
+if (!fs.existsSync(SCORES_DIR)) fs.mkdirSync(SCORES_DIR, { recursive: true });
+
+function getUserScoresFile(username) {
+  const norm = String(username || '').toLowerCase().trim();
+  const hash = crypto.createHash('sha256').update(norm).digest('hex').slice(0, 24);
+  return path.join(SCORES_DIR, `scores_${hash}.json`);
+}
+
+function readUserScores(username) {
+  const file = getUserScoresFile(username);
+  if (!fs.existsSync(file)) return {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function writeUserScores(username, scoresObj) {
+  const file = getUserScoresFile(username);
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(scoresObj, null, 2), 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+const MATCH_KEY_RE = /^\d{4}-\d{2}-\d{2}\|\d{1,2}\|\d{1,2}$/;
+const VALID_OUTCOMES = new Set(['win', 'loss', 'draw', '']);
 
 // Force IPv4 DNS resolution (prevents IPv6 timeouts on dual-stack hosts)
 const ipv4Agent = new https.Agent({
@@ -336,6 +385,8 @@ async function handleApi(req, res, parsedUrl) {
         updatedAt: new Date().toISOString(),
         profile: login.profile,
         todaySchedule: decorateCourtsForUser(todayDay.courts, login.profile.name),
+        scores: readUserScores(username),
+        persistentStorage: IS_PERSISTENT_VOLUME,
       });
     } catch (err) {
       return sendJson(502, { ok: false, error: `Errore connessione a ctimperia.it: ${err.message}` });
@@ -568,6 +619,72 @@ async function handleApi(req, res, parsedUrl) {
     }
   }
 
+  // Personal match scores & notes (scoped to authenticated session.username)
+  if (req.method === 'GET' && parsedUrl.pathname === '/api/scores') {
+    return sendJson(200, {
+      ok: true,
+      scores: readUserScores(session.username),
+      persistentStorage: IS_PERSISTENT_VOLUME,
+    });
+  }
+
+  if ((req.method === 'PUT' || req.method === 'POST') && parsedUrl.pathname === '/api/scores') {
+    const body = await readBody();
+    const key = String(body.key || '').trim();
+    if (!MATCH_KEY_RE.test(key)) {
+      return sendJson(400, { ok: false, error: 'Chiave partita non valida.' });
+    }
+    const score = String(body.score || '').trim().slice(0, 60);
+    const notes = String(body.notes || '').trim().slice(0, 500);
+    const outcome = String(body.outcome || '').trim();
+    if (!VALID_OUTCOMES.has(outcome)) {
+      return sendJson(400, { ok: false, error: 'Esito partita non valido.' });
+    }
+    try {
+      const scores = readUserScores(session.username);
+      if (!score && !notes && !outcome) {
+        delete scores[key];
+      } else {
+        scores[key] = {
+          score,
+          outcome,
+          notes,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      writeUserScores(session.username, scores);
+      return sendJson(200, {
+        ok: true,
+        key,
+        entry: scores[key] || null,
+        scores,
+        persistentStorage: IS_PERSISTENT_VOLUME,
+      });
+    } catch (err) {
+      return sendJson(500, { ok: false, error: `Errore salvataggio punteggio: ${err.message}` });
+    }
+  }
+
+  if (req.method === 'DELETE' && parsedUrl.pathname === '/api/scores') {
+    const key = String(parsedUrl.searchParams.get('key') || '').trim();
+    if (!MATCH_KEY_RE.test(key)) {
+      return sendJson(400, { ok: false, error: 'Chiave partita non valida.' });
+    }
+    try {
+      const scores = readUserScores(session.username);
+      delete scores[key];
+      writeUserScores(session.username, scores);
+      return sendJson(200, {
+        ok: true,
+        key,
+        scores,
+        persistentStorage: IS_PERSISTENT_VOLUME,
+      });
+    } catch (err) {
+      return sendJson(500, { ok: false, error: `Errore rimozione punteggio: ${err.message}` });
+    }
+  }
+
   return sendJson(404, { ok: false, error: 'Endpoint non trovato.' });
 }
 
@@ -661,7 +778,7 @@ const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
   if (parsedUrl.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, service: 'ct-imperia-mobile' }));
+    res.end(JSON.stringify({ ok: true, service: 'ct-imperia-mobile', persistentStorage: IS_PERSISTENT_VOLUME }));
     return;
   }
   if (req.method === 'GET' && parsedUrl.pathname === '/api/weather') {
@@ -690,5 +807,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`CT Imperia Mobile server in ascolto su http://localhost:${PORT}`);
+  console.log(`CT Imperia Mobile server in ascolto su http://localhost:${PORT} (data: ${DATA_DIR})`);
 });

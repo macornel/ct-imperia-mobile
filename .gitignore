@@ -1,4 +1,5 @@
 .cache/
+scores/
 .env
 .env.*
 node_modules/
