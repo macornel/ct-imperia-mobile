@@ -57,7 +57,7 @@ function writeUserScores(username, scoresObj) {
 }
 
 const MATCH_KEY_RE = /^\d{4}-\d{2}-\d{2}\|\d{1,2}\|\d{1,2}$/;
-const VALID_OUTCOMES = new Set(['win', 'loss', 'draw', '']);
+const VALID_OUTCOMES = new Set(['win', 'loss', 'draw', 'training', '']);
 
 // Force IPv4 DNS resolution (prevents IPv6 timeouts on dual-stack hosts)
 const ipv4Agent = new https.Agent({

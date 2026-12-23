@@ -993,7 +993,8 @@ html, body {
 .score-badge.win { background: var(--forest-light); color: var(--forest); border: 1px solid rgba(24, 71, 56, 0.22); }
 .score-badge.loss { background: var(--danger-light); color: var(--danger); border: 1px solid rgba(192, 57, 43, 0.22); }
 .score-badge.draw { background: var(--amber-light); color: var(--amber); border: 1px solid rgba(185, 119, 14, 0.22); }
-.score-badge.neutral { background: var(--sky-light); color: var(--sky); border: 1px solid rgba(37, 99, 235, 0.2); }
+.score-badge.training { background: var(--sky-light); color: var(--sky); border: 1px solid rgba(37, 99, 235, 0.24); }
+.score-badge.neutral { background: var(--surface-alt); color: var(--ink-muted); border: 1px solid var(--border); }
 
 .score-note-preview {
   margin-top: 6px;
@@ -1073,7 +1074,7 @@ html, body {
 
 .outcome-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 8px;
   margin-bottom: 12px;
 }
@@ -1103,6 +1104,11 @@ html, body {
   background: var(--amber-light);
   border-color: var(--amber);
   color: var(--amber);
+}
+.outcome-btn.active-training {
+  background: var(--sky-light);
+  border-color: var(--sky);
+  color: var(--sky);
 }
 
 .field-textarea {

@@ -724,6 +724,7 @@
     if (outcome === 'win') return { label: 'Vinta', short: 'V', icon: '🏆', cls: 'win' };
     if (outcome === 'loss') return { label: 'Persa', short: 'S', icon: '✕', cls: 'loss' };
     if (outcome === 'draw') return { label: 'Sosp. / Pari', short: 'P', icon: '⏸', cls: 'draw' };
+    if (outcome === 'training') return { label: 'Allenamento', short: 'All.', icon: '🎾', cls: 'training' };
     return { label: 'Punteggio', short: '', icon: '🎾', cls: 'neutral' };
   }
 
@@ -813,11 +814,12 @@
         <input id="scoreTextInput" class="field-input tabular" type="text" maxlength="60" placeholder="es. 6-4 6-3 oppure 6-4 4-6 10-8" value="${escapeHtml(existing.score)}" />
       </div>
 
-      <div style="font-size:12px; font-weight:700; color:var(--ink-muted); margin-bottom:6px;">Esito</div>
+      <div style="font-size:12px; font-weight:700; color:var(--ink-muted); margin-bottom:6px;">Esito / Tipo sessione</div>
       <div class="outcome-grid">
         <button type="button" class="outcome-btn" data-outcome-val="win">🏆 Vinta</button>
         <button type="button" class="outcome-btn" data-outcome-val="loss">✕ Persa</button>
         <button type="button" class="outcome-btn" data-outcome-val="draw">⏸ Pari / Sosp.</button>
+        <button type="button" class="outcome-btn" data-outcome-val="training">🎾 Allenamento</button>
       </div>
 
       <div style="margin-bottom:14px;">
@@ -834,7 +836,7 @@
     const updateOutcomeButtons = () => {
       document.querySelectorAll('[data-outcome-val]').forEach((btn) => {
         const v = btn.dataset.outcomeVal;
-        btn.classList.remove('active-win', 'active-loss', 'active-draw');
+        btn.classList.remove('active-win', 'active-loss', 'active-draw', 'active-training');
         if (v === selectedOutcome) btn.classList.add(`active-${v}`);
       });
     };
@@ -1059,6 +1061,8 @@
     let scoreStatsHtml = '';
     if (isMyReport) {
       let scoredCount = 0;
+      let matchCount = 0;
+      let trainings = 0;
       let wins = 0;
       let losses = 0;
       let draws = 0;
@@ -1078,6 +1082,13 @@
         const sc = getScoreEntry(b);
         if (!sc || (!sc.score && !sc.outcome && !sc.notes)) return;
         scoredCount += 1;
+
+        if (sc.outcome === 'training') {
+          trainings += 1;
+          return;
+        }
+
+        matchCount += 1;
         const parsed = parseScoreString(sc.score);
         setsWon += parsed.setsWon;
         setsLost += parsed.setsLost;
@@ -1131,11 +1142,14 @@
         .slice(0, 6);
 
       if (scoredCount > 0) {
+        const countParts = [];
+        if (matchCount) countParts.push(`${matchCount} ${matchCount === 1 ? 'partita' : 'partite'}`);
+        if (trainings) countParts.push(`${trainings} ${trainings === 1 ? 'allenamento' : 'allenamenti'}`);
         scoreStatsHtml = `
           <div class="card" style="margin-bottom:12px;">
-            <div class="section-title">
+            <div class="section-title" style="flex-wrap:wrap; gap:6px;">
               <span>Statistiche Risultati (Personali)</span>
-              <span class="badge badge-free tabular">${scoredCount} ${scoredCount === 1 ? 'partita' : 'partite'}</span>
+              <span class="badge badge-free tabular">${countParts.join(' · ')}</span>
             </div>
             ${totalWithOutcome > 0 ? `
               <div style="display:flex; justify-content:space-between; font-size:13px; font-weight:800;">
@@ -1149,29 +1163,32 @@
                 <div class="wl-seg-loss" style="width:${lBarPct.toFixed(1)}%;"></div>
               </div>
             ` : ''}
-            <div class="score-mini-grid">
-              <div class="score-mini-box">
-                <div class="lbl">% Vittorie</div>
-                <div class="val tabular">${winPct !== null ? `${winPct}%` : '—'}</div>
-                <div class="sub tabular">${wins}V – ${losses}S${draws ? ` – ${draws}P` : ''}</div>
+            ${matchCount > 0 ? `
+              <div class="score-mini-grid">
+                <div class="score-mini-box">
+                  <div class="lbl">% Vittorie</div>
+                  <div class="val tabular">${winPct !== null ? `${winPct}%` : '—'}</div>
+                  <div class="sub tabular">${wins}V – ${losses}S${draws ? ` – ${draws}P` : ''}</div>
+                </div>
+                <div class="score-mini-box">
+                  <div class="lbl">Set V / P</div>
+                  <div class="val tabular">${setsWon + setsLost ? `${setsWon} – ${setsLost}` : '—'}</div>
+                  <div class="sub tabular">${setsWon + setsLost ? `${Math.round((setsWon / (setsWon + setsLost)) * 100)}% set vinti` : 'Nessun set'}</div>
+                </div>
+                <div class="score-mini-box">
+                  <div class="lbl">Game V / P</div>
+                  <div class="val tabular">${gamesWon + gamesLost ? `${gamesWon} – ${gamesLost}` : '—'}</div>
+                  <div class="sub tabular">${gamesWon + gamesLost ? `Diff ${gamesWon - gamesLost >= 0 ? '+' : ''}${gamesWon - gamesLost}` : 'Nessun game'}</div>
+                </div>
+                <div class="score-mini-box">
+                  <div class="lbl">Striscia</div>
+                  <div class="val tabular">${curStreak ? `${curStreak}${curStreakType === 'win' ? 'V' : 'S'}` : '—'}</div>
+                  <div class="sub tabular">Record: ${bestWinStreak}V di fila</div>
+                </div>
               </div>
-              <div class="score-mini-box">
-                <div class="lbl">Set V / P</div>
-                <div class="val tabular">${setsWon + setsLost ? `${setsWon} – ${setsLost}` : '—'}</div>
-                <div class="sub tabular">${setsWon + setsLost ? `${Math.round((setsWon / (setsWon + setsLost)) * 100)}% set vinti` : 'Nessun set'}</div>
-              </div>
-              <div class="score-mini-box">
-                <div class="lbl">Game V / P</div>
-                <div class="val tabular">${gamesWon + gamesLost ? `${gamesWon} – ${gamesLost}` : '—'}</div>
-                <div class="sub tabular">${gamesWon + gamesLost ? `Diff ${gamesWon - gamesLost >= 0 ? '+' : ''}${gamesWon - gamesLost}` : 'Nessun game'}</div>
-              </div>
-              <div class="score-mini-box">
-                <div class="lbl">Striscia</div>
-                <div class="val tabular">${curStreak ? `${curStreak}${curStreakType === 'win' ? 'V' : 'S'}` : '—'}</div>
-                <div class="sub tabular">Record: ${bestWinStreak}V di fila</div>
-              </div>
-            </div>
+            ` : ''}
             <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:${h2hList.length ? '12px' : '0'};">
+              ${trainings ? `<span class="score-badge training tabular">🎾 ${trainings} ${trainings === 1 ? 'Allenamento' : 'Allenamenti'}</span>` : ''}
               ${(byType.singolo.w + byType.singolo.l + byType.singolo.d) ? `<span class="badge badge-muted tabular">Singolo: ${byType.singolo.w}V–${byType.singolo.l}S</span>` : ''}
               ${(byType.doppio.w + byType.doppio.l + byType.doppio.d) ? `<span class="badge badge-muted tabular">Doppio: ${byType.doppio.w}V–${byType.doppio.l}S</span>` : ''}
               ${(bySurface.clay.w + bySurface.clay.l + bySurface.clay.d) ? `<span class="badge badge-clay tabular">Terra: ${bySurface.clay.w}V–${bySurface.clay.l}S</span>` : ''}
