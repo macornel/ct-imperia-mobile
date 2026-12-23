@@ -59,6 +59,342 @@ function writeUserScores(username, scoresObj) {
 const MATCH_KEY_RE = /^\d{4}-\d{2}-\d{2}\|\d{1,2}\|\d{1,2}$/;
 const VALID_OUTCOMES = new Set(['win', 'loss', 'draw', 'training', '']);
 
+// ---------- FITP RANKINGS & IMPERIA/SAVONA TOURNAMENTS ----------
+const FITP_API_HOST = 'dp-myfit-test-function-v2.azurewebsites.net';
+const FITP_DISCIPLINE_TENNIS = 4332;
+const FITP_REGION_LIGURIA = 7;
+const FITP_PROV_IMPERIA = 8;
+const FITP_PROV_SAVONA = 9;
+const FITP_CACHE_TTL_MS = 30 * 60 * 1000;
+
+let fitpTournamentsCache = { ts: 0, data: null };
+const fitpPlayerCache = new Map();
+
+function getUserFitpFile(username) {
+  const norm = String(username || '').toLowerCase().trim();
+  const hash = crypto.createHash('sha256').update(norm).digest('hex').slice(0, 24);
+  return path.join(SCORES_DIR, `fitp_${hash}.json`);
+}
+
+function readUserFitpBinding(username) {
+  const file = getUserFitpFile(username);
+  if (!fs.existsSync(file)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return raw && typeof raw === 'object' && raw.id ? raw : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeUserFitpBinding(username, binding) {
+  const file = getUserFitpFile(username);
+  if (!binding) {
+    try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch (_) {}
+    return;
+  }
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(binding, null, 2), 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+function fitpPost(reqPath, payload) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(payload);
+    const req = https.request(
+      {
+        hostname: FITP_API_HOST,
+        port: 443,
+        path: reqPath,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+          'User-Agent': 'CTImperiaMobile/2.2',
+        },
+        agent: ipv4Agent,
+        family: 4,
+        timeout: 12000,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            return reject(new Error(`FITP HTTP ${res.statusCode}`));
+          }
+          try {
+            resolve(JSON.parse(text));
+          } catch (e) {
+            reject(new Error('Risposta FITP non valida'));
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('FITP timeout')));
+    req.write(body);
+    req.end();
+  });
+}
+
+function normalizeFitpPlayer(g) {
+  const firstName = String(g.n || '').trim();
+  const lastName = String(g.c || '').trim();
+  return {
+    id: String(g.Id || ''),
+    firstName,
+    lastName,
+    fullName: `${firstName} ${lastName}`.trim(),
+    region: String(g.reg || '').trim(),
+    province: String(g.pro || '').trim(),
+    city: String(g.cit || '').trim(),
+    ageCategory: String(g.ce || '').trim(),
+    rank: String(g.gr || '').trim(),
+    category: String(g.cr || '').trim(),
+    bestRank: String(g.mr || '').trim(),
+    bestRankYear: g.mrs || null,
+    matchesWon: Number(g.pv || 0),
+    matchesLost: Number(g.pp || 0),
+    setsWon: Number(g.sv || 0),
+    setsLost: Number(g.sp || 0),
+    gamesWon: Number(g.gv || 0),
+    gamesLost: Number(g.gp || 0),
+    profileUrl: g.Id
+      ? `https://www.fitp.it/Pagina-Giocatore?cardNumber=${encodeURIComponent(g.Id)}`
+      : 'https://www.fitp.it/Campionati-tornei-e-classifiche/Classifiche/Ricerca-Giocatore',
+  };
+}
+
+function normalizeNameTokens(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+async function queryFitpPlayers(freetext, { regionId = FITP_REGION_LIGURIA, provinceId = null, limit = 20 } = {}) {
+  const resp = await fitpPost('/api/v1/tesserati/list', {
+    id_disciplina: FITP_DISCIPLINE_TENNIS,
+    id_provincia: provinceId,
+    id_regione: regionId,
+    id_gruppo_rank: null,
+    id_categoria_rank: null,
+    id_categoria_eta: null,
+    sesso: null,
+    freetext: String(freetext || '').trim(),
+    rowstoskip: 0,
+    fetchrows: limit,
+    sortcolumn: 'cognome',
+    sortorder: 'asc',
+  });
+  return Array.isArray(resp.giocatori) ? resp.giocatori.map(normalizeFitpPlayer) : [];
+}
+
+function scoreFitpCandidate(p, targetTokens) {
+  const candTokens = normalizeNameTokens(`${p.firstName} ${p.lastName}`);
+  let score = 0;
+  const matched = targetTokens.filter((t) => candTokens.includes(t)).length;
+  score += matched * 40;
+  if (matched === targetTokens.length && candTokens.length === targetTokens.length) score += 60;
+  if (p.province.toLowerCase() === 'imperia') score += 30;
+  else if (p.region.toLowerCase() === 'liguria') score += 15;
+  if (p.rank && p.rank !== '4.NC') score += 5;
+  return score;
+}
+
+async function resolveFitpPlayerForSession(session, { forceRefresh = false } = {}) {
+  const binding = readUserFitpBinding(session.username);
+  const cacheKey = `${session.username}|${binding ? binding.id : session.profile.name}`;
+  const cached = fitpPlayerCache.get(cacheKey);
+  if (!forceRefresh && cached && Date.now() - cached.ts < FITP_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  let candidates = [];
+  let player = null;
+
+  if (binding && binding.query) {
+    const list = await queryFitpPlayers(binding.query, { regionId: null, limit: 25 }).catch(() => []);
+    player = list.find((p) => p.id === binding.id) || list[0] || null;
+    candidates = list.slice(0, 8);
+  }
+
+  if (!player) {
+    const queryName = String(session.profile.name || '').trim();
+    const targetTokens = normalizeNameTokens(queryName);
+    if (queryName) {
+      // 1. Search in Liguria first
+      let list = await queryFitpPlayers(queryName, { regionId: FITP_REGION_LIGURIA, limit: 15 }).catch(() => []);
+      // 2. Fallback across Italy if not found in Liguria
+      if (!list.length) {
+        list = await queryFitpPlayers(queryName, { regionId: null, limit: 15 }).catch(() => []);
+      }
+      // 3. Fallback by surname in Imperia/Liguria if full name differs slightly
+      if (!list.length && targetTokens.length >= 2) {
+        const lastTok = targetTokens[targetTokens.length - 1];
+        const firstTok = targetTokens[0];
+        const byLast = await queryFitpPlayers(lastTok, { regionId: FITP_REGION_LIGURIA, limit: 25 }).catch(() => []);
+        list = byLast.filter((p) => {
+          const ct = normalizeNameTokens(`${p.firstName} ${p.lastName}`);
+          return ct.includes(lastTok) && ct.some((x) => x.startsWith(firstTok.slice(0, 3)));
+        });
+        if (!list.length) {
+          const byFirst = await queryFitpPlayers(firstTok, { regionId: FITP_REGION_LIGURIA, limit: 25 }).catch(() => []);
+          list = byFirst.filter((p) => {
+            const ct = normalizeNameTokens(`${p.firstName} ${p.lastName}`);
+            return ct.includes(firstTok) && ct.some((x) => x.startsWith(lastTok.slice(0, 3)));
+          });
+        }
+      }
+      list.sort((a, b) => scoreFitpCandidate(b, targetTokens) - scoreFitpCandidate(a, targetTokens));
+      candidates = list.slice(0, 8);
+      player = candidates[0] || null;
+    }
+  }
+
+  const out = {
+    player,
+    candidates,
+    isCustomLinked: Boolean(binding && player && player.id === binding.id),
+  };
+  fitpPlayerCache.set(cacheKey, { ts: Date.now(), data: out });
+  return out;
+}
+
+function parseDmyToIso(dmy) {
+  const m = String(dmy || '').match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  return m ? `${m[3]}-${m[2]}-${m[1]}` : '9999-12-31';
+}
+
+function formatFitpRankRange(catClass) {
+  if (!catClass) return '';
+  const items = String(catClass).split(';').map((s) => s.trim()).filter(Boolean);
+  if (!items.length) return '';
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (first === '1' && last === '4.NC') return 'Open (tutte le cat.)';
+  if (first === '4.1' && last === '4.NC') return '4ª Cat. (4.1 – 4.NC)';
+  if (first === '3.1' && last === '4.NC') return 'Lim. 3.1 (3.1 – 4.NC)';
+  if (first === last) return first;
+  return `${first} – ${last}`;
+}
+
+function buildPucTournamentUrl(t) {
+  const src = String(t.id_fonte || '').toUpperCase();
+  if (src === 'TORNEI FITP' || src === 'TORNEI FIT') {
+    return `https://www.fitp.it/Tornei/Dettaglio-Competizione.html?competitionId=${encodeURIComponent(t.guid || '')}`;
+  }
+  if (src === 'TORNEI TPRA') {
+    return `https://tpra2.fitp.it/tornei/dettaglio-torneo/${encodeURIComponent(t.id_torneo_digital || '')}?disciplina=tennis&settore=${encodeURIComponent(t.id_settore ?? 1)}`;
+  }
+  if (src === 'CAMPIONATI A SQUADRE') {
+    return `https://www.fitp.it/Tornei/Campionato-a-squadre-dettagli?competitionId=${encodeURIComponent(t.guid || '')}`;
+  }
+  return 'https://www.fitp.it/Tornei/Ricerca-tornei?province=IM,SV&region=Liguria';
+}
+
+function normalizeFitpTournament(t) {
+  const rankCodes = t.cat_class
+    ? String(t.cat_class).split(';').map((s) => s.trim().toUpperCase()).filter(Boolean)
+    : [];
+  const ageCodes = t.cat_eta
+    ? String(t.cat_eta).split(';').map((s) => s.trim().toUpperCase()).filter(Boolean)
+    : [];
+  const name = String(t.nome_torneo || '').trim();
+  const isYouthByAge = ageCodes.length > 0 && ageCodes.every((c) => /^U\d+/i.test(c));
+  const isYouthByName = !ageCodes.length && /\b(under\s*\d+|u\.?\s*(?:10|12|14|16|18)|giovanil)/i.test(name);
+  const statusMap = {
+    3: { code: 'open', label: 'Iscrizioni Aperte' },
+    2: { code: 'live', label: 'In corso' },
+    4: { code: 'scheduled', label: 'In programma' },
+    1: { code: 'ended', label: 'Concluso' },
+  };
+  const st = statusMap[t.id_statoPUC] || { code: 'scheduled', label: 'In programma' };
+  const source = String(t.id_fonte || 'TORNEI FITP').toUpperCase();
+  return {
+    uid: t.guid && t.guid !== '11111111-1111-1111-1111-111111111111' ? t.guid : `tpra-${t.id_torneo_digital}`,
+    name,
+    source,
+    circuit: source.includes('TPRA') ? 'TPRA' : source.includes('SQUADRE') ? 'SQUADRE' : 'FITP',
+    statusCode: st.code,
+    statusLabel: st.label,
+    startDate: String(t.data_inizio || ''),
+    endDate: String(t.data_fine || ''),
+    startIso: parseDmyToIso(t.data_inizio),
+    endIso: parseDmyToIso(t.data_fine),
+    city: String(t.citta || '').trim(),
+    province: String(t.provincia || '').trim(),
+    provinceCode: String(t.sigla_provincia || '').trim().toUpperCase(),
+    club: String(t.tennisclub || '').trim(),
+    onlineRegistration: Boolean(t.iscrizione_online),
+    gender: String(t.tipo_torneo || '').replace(/;/g, ' / ').trim(),
+    rankCodes,
+    rankRange: formatFitpRankRange(t.cat_class),
+    ageCodes,
+    isYouthOnly: isYouthByAge || isYouthByName,
+    url: buildPucTournamentUrl(t),
+  };
+}
+
+async function fetchFitpTournamentsImSv({ forceRefresh = false } = {}) {
+  if (!forceRefresh && fitpTournamentsCache.data && Date.now() - fitpTournamentsCache.ts < FITP_CACHE_TTL_MS) {
+    return fitpTournamentsCache.data;
+  }
+  const makePayload = (provId) => ({
+    guid: '',
+    profilazione: '',
+    freetext: null,
+    id_regione: FITP_REGION_LIGURIA,
+    id_provincia: provId,
+    id_stato: null,
+    id_disciplina: FITP_DISCIPLINE_TENNIS,
+    sesso: null,
+    data_inizio: null,
+    data_fine: null,
+    tipo_competizione: null,
+    categoria_eta: null,
+    id_classifica: null,
+    classifica: null,
+    massimale_montepremi: null,
+    iscrizioneStranieriNonTesseratiFitAbilitata: null,
+    id_area_regionale: null,
+    ambito: null,
+    rowstoskip: 0,
+    fetchrows: 40,
+    sortcolumn: 'data_inizio',
+    sortorder: 'asc',
+  });
+
+  const [imRes, svRes] = await Promise.all([
+    fitpPost('/api/v3/tornei/puc/list', makePayload(FITP_PROV_IMPERIA)).catch(() => ({ competizioni: [] })),
+    fitpPost('/api/v3/tornei/puc/list', makePayload(FITP_PROV_SAVONA)).catch(() => ({ competizioni: [] })),
+  ]);
+
+  const raw = [
+    ...(Array.isArray(imRes.competizioni) ? imRes.competizioni : []),
+    ...(Array.isArray(svRes.competizioni) ? svRes.competizioni : []),
+  ];
+
+  const seen = new Set();
+  const list = raw
+    .filter((t) => t.id_statoPUC !== 1) // exclude already concluded tournaments
+    .map(normalizeFitpTournament)
+    .filter((t) => {
+      if (seen.has(t.uid)) return false;
+      seen.add(t.uid);
+      return true;
+    })
+    .sort((a, b) => a.startIso.localeCompare(b.startIso) || a.provinceCode.localeCompare(b.provinceCode));
+
+  fitpTournamentsCache = { ts: Date.now(), data: list };
+  return list;
+}
+
 // Force IPv4 DNS resolution (prevents IPv6 timeouts on dual-stack hosts)
 const ipv4Agent = new https.Agent({
   keepAlive: true,
@@ -682,6 +1018,93 @@ async function handleApi(req, res, parsedUrl) {
       });
     } catch (err) {
       return sendJson(500, { ok: false, error: `Errore rimozione punteggio: ${err.message}` });
+    }
+  }
+
+  // FITP Ranking & Imperia/Savona Tournaments
+  if (req.method === 'GET' && parsedUrl.pathname === '/api/fitp/profile') {
+    const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
+    try {
+      const [playerInfo, tournaments] = await Promise.all([
+        resolveFitpPlayerForSession(session, { forceRefresh }).catch(() => ({
+          player: null,
+          candidates: [],
+          isCustomLinked: false,
+        })),
+        fetchFitpTournamentsImSv({ forceRefresh }).catch(() => []),
+      ]);
+      return sendJson(200, {
+        ok: true,
+        player: playerInfo.player,
+        candidates: playerInfo.candidates,
+        isCustomLinked: playerInfo.isCustomLinked,
+        tournaments,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      return sendJson(502, { ok: false, error: `Errore FITP: ${err.message}` });
+    }
+  }
+
+  if (req.method === 'GET' && parsedUrl.pathname === '/api/fitp/search') {
+    const q = String(parsedUrl.searchParams.get('q') || '').trim();
+    const onlyLiguria = parsedUrl.searchParams.get('liguria') !== '0';
+    if (q.length < 2) {
+      return sendJson(400, { ok: false, error: 'Inserisci almeno 2 caratteri per cercare su FITP.' });
+    }
+    try {
+      let players = await queryFitpPlayers(q, {
+        regionId: onlyLiguria ? FITP_REGION_LIGURIA : null,
+        limit: 20,
+      });
+      if (!players.length && onlyLiguria) {
+        players = await queryFitpPlayers(q, { regionId: null, limit: 20 });
+      }
+      return sendJson(200, { ok: true, players });
+    } catch (err) {
+      return sendJson(502, { ok: false, error: `Errore ricerca FITP: ${err.message}` });
+    }
+  }
+
+  if (req.method === 'PUT' && parsedUrl.pathname === '/api/fitp/player') {
+    const body = await readBody();
+    const id = String(body.id || '').trim();
+    const query = String(body.query || body.fullName || '').trim().slice(0, 80);
+    if (!id || !query) {
+      return sendJson(400, { ok: false, error: 'Dati giocatore FITP incompleti.' });
+    }
+    try {
+      writeUserFitpBinding(session.username, { id, query, savedAt: new Date().toISOString() });
+      for (const k of fitpPlayerCache.keys()) {
+        if (k.startsWith(`${session.username}|`)) fitpPlayerCache.delete(k);
+      }
+      const playerInfo = await resolveFitpPlayerForSession(session, { forceRefresh: true });
+      return sendJson(200, {
+        ok: true,
+        player: playerInfo.player,
+        candidates: playerInfo.candidates,
+        isCustomLinked: playerInfo.isCustomLinked,
+      });
+    } catch (err) {
+      return sendJson(500, { ok: false, error: `Errore salvataggio scheda FITP: ${err.message}` });
+    }
+  }
+
+  if (req.method === 'DELETE' && parsedUrl.pathname === '/api/fitp/player') {
+    try {
+      writeUserFitpBinding(session.username, null);
+      for (const k of fitpPlayerCache.keys()) {
+        if (k.startsWith(`${session.username}|`)) fitpPlayerCache.delete(k);
+      }
+      const playerInfo = await resolveFitpPlayerForSession(session, { forceRefresh: true });
+      return sendJson(200, {
+        ok: true,
+        player: playerInfo.player,
+        candidates: playerInfo.candidates,
+        isCustomLinked: playerInfo.isCustomLinked,
+      });
+    } catch (err) {
+      return sendJson(500, { ok: false, error: `Errore reset scheda FITP: ${err.message}` });
     }
   }
 

@@ -38,6 +38,16 @@
     weatherLoading: false,
     scores: {},
     persistentStorage: false,
+    fitpLoaded: false,
+    fitpLoading: false,
+    fitpError: '',
+    fitpPlayer: null,
+    fitpCandidates: [],
+    fitpCustomLinked: false,
+    fitpTournaments: [],
+    fitpProvFilter: 'all', // 'all' | 'IM' | 'SV'
+    fitpCircuitFilter: 'all', // 'all' | 'FITP' | 'TPRA'
+    fitpOnlyRelevant: true,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -156,6 +166,13 @@
     state.myBookings = [];
     state.scores = {};
     state.persistentStorage = false;
+    state.fitpLoaded = false;
+    state.fitpLoading = false;
+    state.fitpError = '';
+    state.fitpPlayer = null;
+    state.fitpCandidates = [];
+    state.fitpCustomLinked = false;
+    state.fitpTournaments = [];
     sessionStorage.removeItem('ct_token');
     $('appView').classList.add('hidden');
     $('loginView').classList.remove('hidden');
@@ -1384,9 +1401,339 @@
     `;
   }
 
+  // ---------- FITP RANKING & TOURNAMENTS (PROFILE TAB) ----------
+  async function loadFitpProfile({ forceRefresh = false } = {}) {
+    if (!state.token || state.fitpLoading) return;
+    state.fitpLoading = true;
+    state.fitpError = '';
+    if (forceRefresh && state.tab === 'profile') render();
+    try {
+      const data = await api(`/api/fitp/profile${forceRefresh ? '?refresh=1' : ''}`);
+      state.fitpPlayer = data.player || null;
+      state.fitpCandidates = data.candidates || [];
+      state.fitpCustomLinked = Boolean(data.isCustomLinked);
+      state.fitpTournaments = data.tournaments || [];
+      state.fitpLoaded = true;
+    } catch (err) {
+      state.fitpError = err.message || 'Impossibile contattare il portale FITP';
+      state.fitpLoaded = true;
+    } finally {
+      state.fitpLoading = false;
+      if (state.tab === 'profile') render();
+    }
+  }
+
+  function mapFitpAgeCode(ageCategory) {
+    const s = String(ageCategory || '').trim().toLowerCase();
+    const u = s.match(/^under\s*(\d+)$/);
+    if (u) return `U${u[1].padStart(2, '0')}`;
+    const o = s.match(/^over\s*(\d+)$/);
+    if (o) return `O${o[1]}`;
+    if (s === 'nor') return 'NOR';
+    if (s === 'nof') return 'NOF';
+    return '';
+  }
+
+  function isTournamentRelevant(t, player) {
+    // Exclude youth-only tournaments for adult players (or if no youth player is linked)
+    const ageCode = player ? mapFitpAgeCode(player.ageCategory) : '';
+    const isYouthPlayer = /^U\d+$/.test(ageCode);
+    if (t.isYouthOnly && !isYouthPlayer) return false;
+    if (!player) return !t.isYouthOnly;
+
+    if (ageCode && t.ageCodes && t.ageCodes.length) {
+      const hasAge = t.ageCodes.includes(ageCode) ||
+        (ageCode.startsWith('O') && (t.ageCodes.includes('NOR') || t.ageCodes.includes('NOF')));
+      if (!hasAge) return false;
+    }
+
+    const rank = String(player.rank || '').trim().toUpperCase();
+    if (!rank) return !t.isYouthOnly;
+    if (t.circuit === 'TPRA') {
+      // TPRA is targeted at 4th category / 4.NC (and 3.5 entry/expert)
+      return !t.isYouthOnly && (rank.startsWith('4.') || rank === '3.5' || rank === 'NC');
+    }
+    if (t.rankCodes && t.rankCodes.length) {
+      return t.rankCodes.includes(rank);
+    }
+    return !t.isYouthOnly;
+  }
+
+  function openFitpSearchSheet() {
+    const initialQ = state.fitpPlayer ? state.fitpPlayer.fullName : (state.profile?.name || '');
+    openSheet(`
+      <div class="sheet-handle"></div>
+      <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:12px;">
+        <div>
+          <span class="badge badge-free">Classifica FITP</span>
+          <h3 style="margin:6px 0 2px; font-family:'Fraunces',serif; font-size:20px;">Collega scheda FITP</h3>
+          <div style="font-size:13px; color:var(--ink-muted);">Cerca per cognome o nome sull'elenco agonisti FITP.</div>
+        </div>
+        <button id="closeFitpSearchBtn" class="btn btn-ghost" style="padding:7px 11px; border-radius:10px; font-size:13px;">Chiudi</button>
+      </div>
+
+      <div style="display:flex; gap:8px; margin-bottom:10px;">
+        <input id="fitpSearchInput" class="field-input" type="search" value="${escapeHtml(initialQ)}" placeholder="Es. Rossi Mario..." style="flex:1;" />
+        <button id="runFitpSearchBtn" type="button" class="btn btn-primary" style="padding:10px 14px;">Cerca</button>
+      </div>
+      <label style="display:flex; align-items:center; gap:7px; font-size:12.5px; color:var(--ink-muted); margin-bottom:12px; cursor:pointer;">
+        <input id="fitpOnlyLiguriaChk" type="checkbox" checked />
+        <span>Priorità Liguria (se non trovato cerca in tutta Italia)</span>
+      </label>
+
+      <div id="fitpSearchResults" style="display:grid; gap:8px; max-height:46vh; overflow-y:auto;"></div>
+
+      ${state.fitpCustomLinked ? `
+        <div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border); text-align:center;">
+          <button id="resetFitpBindingBtn" type="button" class="btn btn-ghost" style="font-size:12.5px; color:var(--danger);">Ripristina ricerca automatica (${escapeHtml(state.profile?.name)})</button>
+        </div>` : ''}
+    `);
+
+    $('closeFitpSearchBtn').onclick = closeSheet;
+
+    const renderCandidatesList = (players) => {
+      const box = $('fitpSearchResults');
+      if (!box) return;
+      if (!players.length) {
+        box.innerHTML = `<div style="text-align:center; padding:18px 8px; font-size:13px; color:var(--ink-muted);">Nessun tesserato FITP trovato. Prova solo con il cognome.</div>`;
+        return;
+      }
+      box.innerHTML = players.map((pl, idx) => `
+        <button type="button" class="fitp-cand-row" data-pick-fitp="${idx}">
+          <div style="min-width:0;">
+            <div style="font-weight:800; font-size:14px; color:var(--ink);">${escapeHtml(pl.fullName)}</div>
+            <div style="font-size:12px; color:var(--ink-muted); margin-top:2px;">
+              ${escapeHtml(pl.city || pl.province || pl.region)}${pl.province ? ` (${escapeHtml(pl.province)})` : ''}${pl.ageCategory ? ` · ${escapeHtml(pl.ageCategory)}` : ''}
+            </div>
+          </div>
+          <span class="score-badge win tabular" style="font-size:13px;">${escapeHtml(pl.rank || '—')}</span>
+        </button>
+      `).join('');
+
+      box.querySelectorAll('[data-pick-fitp]').forEach((btn) => {
+        btn.onclick = async () => {
+          const picked = players[Number(btn.dataset.pickFitp)];
+          if (!picked) return;
+          btn.disabled = true;
+          try {
+            const resp = await api('/api/fitp/player', {
+              method: 'PUT',
+              body: JSON.stringify({ id: picked.id, query: picked.fullName }),
+            });
+            state.fitpPlayer = resp.player || picked;
+            state.fitpCandidates = resp.candidates || [];
+            state.fitpCustomLinked = true;
+            closeSheet();
+            render();
+            showToast(`Scheda FITP collegata: ${state.fitpPlayer.fullName} (${state.fitpPlayer.rank})`);
+          } catch (err) {
+            btn.disabled = false;
+            showToast('Errore: ' + err.message);
+          }
+        };
+      });
+    };
+
+    if (state.fitpCandidates && state.fitpCandidates.length) {
+      renderCandidatesList(state.fitpCandidates);
+    }
+
+    const doSearch = async () => {
+      const q = $('fitpSearchInput').value.trim();
+      if (q.length < 2) return showToast('Inserisci almeno 2 caratteri');
+      const box = $('fitpSearchResults');
+      box.innerHTML = `<div style="text-align:center; padding:18px; font-size:13px; color:var(--ink-muted);">Ricerca su fitp.it in corso...</div>`;
+      try {
+        const onlyLig = $('fitpOnlyLiguriaChk').checked ? '1' : '0';
+        const resp = await api(`/api/fitp/search?q=${encodeURIComponent(q)}&liguria=${onlyLig}`);
+        renderCandidatesList(resp.players || []);
+      } catch (err) {
+        box.innerHTML = `<div style="text-align:center; padding:18px; font-size:13px; color:var(--danger);">${escapeHtml(err.message)}</div>`;
+      }
+    };
+
+    $('runFitpSearchBtn').onclick = doSearch;
+    $('fitpSearchInput').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); doSearch(); } };
+
+    if ($('resetFitpBindingBtn')) {
+      $('resetFitpBindingBtn').onclick = async () => {
+        try {
+          const resp = await api('/api/fitp/player', { method: 'DELETE' });
+          state.fitpPlayer = resp.player || null;
+          state.fitpCandidates = resp.candidates || [];
+          state.fitpCustomLinked = false;
+          closeSheet();
+          render();
+          showToast('Ricerca automatica FITP ripristinata.');
+        } catch (err) {
+          showToast('Errore: ' + err.message);
+        }
+      };
+    }
+  }
+
   // ---------- PROFILE TAB ----------
   function renderProfileTab() {
     const p = state.profile;
+    if (!state.fitpLoaded && !state.fitpLoading) {
+      loadFitpProfile();
+    }
+
+    const fp = state.fitpPlayer;
+    const yearNow = (p.serverDate || String(new Date().getFullYear())).slice(0, 4);
+
+    // FITP Ranking Card HTML
+    let fitpRankCardHtml = '';
+    if (state.fitpLoading && !state.fitpLoaded) {
+      fitpRankCardHtml = `
+        <div class="card" style="margin-bottom:12px;">
+          <div class="section-title"><span>Classifica FITP · Tennis</span></div>
+          <div style="text-align:center; padding:18px 8px; font-size:13px; color:var(--ink-muted);">Ricerca classifica su fitp.it per <strong>${escapeHtml(p.name)}</strong>...</div>
+        </div>`;
+    } else if (fp) {
+      const mTot = fp.matchesWon + fp.matchesLost;
+      const mPct = mTot ? Math.round((fp.matchesWon / mTot) * 100) : null;
+      fitpRankCardHtml = `
+        <div class="card" style="margin-bottom:12px;">
+          <div class="section-title" style="flex-wrap:wrap; gap:6px;">
+            <span>Classifica FITP · Tennis</span>
+            <div style="display:flex; gap:6px;">
+              <button id="openFitpSearchBtn" type="button" class="pill" style="padding:4px 10px; font-size:11.5px;">Cambia</button>
+              <button id="refreshFitpBtn" type="button" class="pill" style="padding:4px 10px; font-size:11.5px;" ${state.fitpLoading ? 'disabled' : ''}>${state.fitpLoading ? '...' : 'Aggiorna'}</button>
+            </div>
+          </div>
+
+          <div class="fitp-rank-hero">
+            <div class="fitp-rank-pill">
+              <div class="rk-val tabular">${escapeHtml(fp.rank || '—')}</div>
+              <div class="rk-cat">${escapeHtml(fp.category ? `${fp.category} Cat.` : 'FITP')}</div>
+            </div>
+            <div style="min-width:0; flex:1;">
+              <div style="font-weight:800; font-size:15.5px; color:var(--ink);">${escapeHtml(fp.fullName)}</div>
+              <div style="font-size:12.5px; color:var(--ink-muted); margin-top:2px;">
+                ${escapeHtml(fp.city || fp.province || fp.region)}${fp.province ? ` (${escapeHtml(fp.province)})` : ''}${fp.ageCategory ? ` · ${escapeHtml(fp.ageCategory)}` : ''}
+              </div>
+              <div style="display:flex; flex-wrap:wrap; gap:5px; margin-top:6px;">
+                ${fp.bestRank ? `<span class="badge badge-amber tabular">Best: ${escapeHtml(fp.bestRank)}${fp.bestRankYear ? ` (${fp.bestRankYear})` : ''}</span>` : ''}
+                ${mPct !== null ? `<span class="badge badge-free tabular">${mPct}% vittorie ${yearNow}</span>` : ''}
+              </div>
+            </div>
+          </div>
+
+          <div class="fitp-stats-strip">
+            <div class="fitp-stat-box">
+              <div class="lbl">Partite ${yearNow}</div>
+              <div class="val tabular">${fp.matchesWon}V – ${fp.matchesLost}S</div>
+            </div>
+            <div class="fitp-stat-box">
+              <div class="lbl">Set ${yearNow}</div>
+              <div class="val tabular">${fp.setsWon} – ${fp.setsLost}</div>
+            </div>
+            <div class="fitp-stat-box">
+              <div class="lbl">Game ${yearNow}</div>
+              <div class="val tabular">${fp.gamesWon} – ${fp.gamesLost}</div>
+            </div>
+          </div>
+
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span style="font-size:11.5px; color:var(--ink-subtle);">
+              ${state.fitpCandidates.length > 1 && !state.fitpCustomLinked ? `Trovati ${state.fitpCandidates.length} omonimi: verifica con "Cambia"` : 'Fonte: elenco agonisti fitp.it'}
+            </span>
+            <a href="${fp.profileUrl}" target="_blank" rel="noopener" style="font-size:12.5px; font-weight:800; color:var(--forest); text-decoration:none;">Scheda FITP ↗</a>
+          </div>
+        </div>`;
+    } else {
+      fitpRankCardHtml = `
+        <div class="card" style="margin-bottom:12px;">
+          <div class="section-title">
+            <span>Classifica FITP · Tennis</span>
+            <button id="refreshFitpBtn" type="button" class="pill" style="padding:4px 10px; font-size:11.5px;" ${state.fitpLoading ? 'disabled' : ''}>${state.fitpLoading ? '...' : 'Aggiorna'}</button>
+          </div>
+          <p style="font-size:13px; color:var(--ink-muted); margin:0 0 10px;">
+            ${state.fitpError ? escapeHtml(state.fitpError) : `Nessuna tessera agonistica FITP trovata automaticamente per <strong>${escapeHtml(p.name)}</strong>.`}
+          </p>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="openFitpSearchBtn" type="button" class="btn btn-primary" style="padding:9px 14px; font-size:13px;">Cerca manualmente su FITP</button>
+            <a href="https://www.fitp.it/Campionati-tornei-e-classifiche/Classifiche/Ricerca-Giocatore?region=Liguria" target="_blank" rel="noopener" class="btn btn-ghost" style="padding:9px 14px; font-size:13px; text-decoration:none;">Apri fitp.it ↗</a>
+          </div>
+        </div>`;
+    }
+
+    // Relevant Tournaments (Imperia & Savona) Card HTML
+    const allTours = state.fitpTournaments || [];
+    const relevantTours = allTours.filter((t) => isTournamentRelevant(t, fp));
+    const filteredTours = allTours.filter((t) => {
+      if (state.fitpOnlyRelevant && !isTournamentRelevant(t, fp)) return false;
+      if (state.fitpProvFilter !== 'all' && t.provinceCode !== state.fitpProvFilter) return false;
+      if (state.fitpCircuitFilter !== 'all' && t.circuit !== state.fitpCircuitFilter) return false;
+      return true;
+    });
+
+    const statusBadgeClass = (code) => {
+      if (code === 'open') return 'score-badge win';
+      if (code === 'live') return 'score-badge draw';
+      return 'score-badge training';
+    };
+
+    const imCount = allTours.filter((t) => t.provinceCode === 'IM').length;
+    const svCount = allTours.filter((t) => t.provinceCode === 'SV').length;
+
+    const fitpToursCardHtml = `
+      <div class="card" style="margin-bottom:12px;">
+        <div class="section-title" style="flex-wrap:wrap; gap:6px;">
+          <span>Tornei FITP · Imperia & Savona</span>
+          <span class="badge badge-free tabular">${filteredTours.length} ${filteredTours.length === 1 ? 'torneo' : 'tornei'}</span>
+        </div>
+
+        <div class="filter-row" style="margin-bottom:8px;">
+          <button type="button" class="pill ${state.fitpOnlyRelevant ? 'active' : ''}" data-fitp-rel="toggle">
+            ${fp ? `Per la mia cat. (${fp.rank}) · ${relevantTours.length}` : `Adulti / Rilevanti (${relevantTours.length})`}
+          </button>
+          <button type="button" class="pill ${state.fitpProvFilter === 'all' ? 'active' : ''}" data-fitp-prov="all">IM + SV (${allTours.length})</button>
+          <button type="button" class="pill ${state.fitpProvFilter === 'IM' ? 'active' : ''}" data-fitp-prov="IM">Imperia (${imCount})</button>
+          <button type="button" class="pill ${state.fitpProvFilter === 'SV' ? 'active' : ''}" data-fitp-prov="SV">Savona (${svCount})</button>
+          <button type="button" class="pill ${state.fitpCircuitFilter === 'FITP' ? 'active' : ''}" data-fitp-circ="FITP">Solo FITP</button>
+          <button type="button" class="pill ${state.fitpCircuitFilter === 'TPRA' ? 'active' : ''}" data-fitp-circ="TPRA">Solo TPRA</button>
+        </div>
+
+        ${state.fitpLoading && !state.fitpLoaded ? `
+          <div style="text-align:center; padding:18px 8px; font-size:13px; color:var(--ink-muted);">Caricamento tornei attivi e in programma (IM & SV)...</div>
+        ` : filteredTours.length ? `
+          <div>
+            ${filteredTours.slice(0, 18).map((t) => {
+              const rel = isTournamentRelevant(t, fp);
+              const dateRange = t.startDate === t.endDate || !t.endDate ? t.startDate : `${t.startDate} – ${t.endDate}`;
+              return `
+                <div class="fitp-tour-item">
+                  <div style="display:flex; flex-wrap:wrap; align-items:center; gap:5px;">
+                    <span class="${statusBadgeClass(t.statusCode)}" style="font-size:11px; padding:2px 8px;">${escapeHtml(t.statusLabel)}</span>
+                    <span class="badge ${t.provinceCode === 'IM' ? 'badge-clay' : 'badge-muted'}">${escapeHtml(t.provinceCode)}</span>
+                    <span class="badge badge-muted">${escapeHtml(t.circuit)}</span>
+                    ${fp && rel ? `<span class="badge badge-free">✓ Compatibile</span>` : ''}
+                  </div>
+                  <a href="${t.url}" target="_blank" rel="noopener" class="fitp-tour-title">${escapeHtml(t.name)}</a>
+                  <div class="fitp-tour-meta">
+                    <div>📍 ${escapeHtml(t.club)}${t.city ? ` · <strong>${escapeHtml(t.city)}</strong>` : ''}</div>
+                    <div class="tabular" style="margin-top:2px;">
+                      📅 ${escapeHtml(dateRange)}${t.rankRange ? ` · 🏅 ${escapeHtml(t.rankRange)}` : ''}${t.gender ? ` · ${escapeHtml(t.gender)}` : ''}
+                    </div>
+                  </div>
+                </div>`;
+            }).join('')}
+          </div>
+        ` : `
+          <div style="text-align:center; padding:18px 8px; font-size:13px; color:var(--ink-muted);">
+            Nessun torneo attivo o in programma con i filtri selezionati.${state.fitpOnlyRelevant && allTours.length ? ' Prova a disattivare il filtro classifica.' : ''}
+          </div>
+        `}
+
+        <div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span style="font-size:11.5px; color:var(--ink-subtle);">Portale Unico Competizioni FITP</span>
+          <a href="https://www.fitp.it/Tornei/Ricerca-tornei?province=IM,SV&region=Liguria" target="_blank" rel="noopener" style="font-size:12.5px; font-weight:800; color:var(--forest); text-decoration:none;">Tutti i tornei IM & SV ↗</a>
+        </div>
+      </div>
+    `;
+
     return `
       <div class="card" style="margin-bottom:12px; background:linear-gradient(135deg, #184738 0%, #245E4B 100%); color:#fff; border:none;">
         <div style="font-size:12px; opacity:0.8; text-transform:uppercase; letter-spacing:0.06em;">Tessera Socio CT Imperia</div>
@@ -1400,6 +1747,10 @@
           <a href="https://www.ctimperia.it/gestione/ricarica.php" target="_blank" rel="noopener" class="btn" style="background:#D8E84B; color:#16221D; padding:10px 15px; text-decoration:none; font-size:13.5px;">Ricarica Nexi</a>
         </div>
       </div>
+
+      ${fitpRankCardHtml}
+
+      ${fitpToursCardHtml}
 
       <div class="card" style="margin-bottom:12px;">
         <div class="section-title"><span>Cambio Profilo & Sessione</span></div>
@@ -1641,6 +1992,21 @@
     mc.querySelectorAll('[data-cy]').forEach((el) => { el.onclick = () => { state.reportChartYear = el.dataset.cy; render(); }; });
     if ($('exportCsvBtn')) $('exportCsvBtn').onclick = exportCsv;
 
+    if ($('openFitpSearchBtn')) $('openFitpSearchBtn').onclick = openFitpSearchSheet;
+    if ($('refreshFitpBtn')) $('refreshFitpBtn').onclick = () => loadFitpProfile({ forceRefresh: true });
+    mc.querySelectorAll('[data-fitp-rel]').forEach((el) => {
+      el.onclick = () => { state.fitpOnlyRelevant = !state.fitpOnlyRelevant; render(); };
+    });
+    mc.querySelectorAll('[data-fitp-prov]').forEach((el) => {
+      el.onclick = () => { state.fitpProvFilter = el.dataset.fitpProv; render(); };
+    });
+    mc.querySelectorAll('[data-fitp-circ]').forEach((el) => {
+      el.onclick = () => {
+        state.fitpCircuitFilter = state.fitpCircuitFilter === el.dataset.fitpCirc ? 'all' : el.dataset.fitpCirc;
+        render();
+      };
+    });
+
     const doLogout = async () => {
       await api('/api/logout', { method: 'POST' }).catch(() => {});
       logoutLocal();
@@ -1661,17 +2027,22 @@
 
   async function refreshCurrentView() {
     if (!state.token) return;
-    if (state.tab === 'book' || state.tab === 'profile') {
+    if (state.tab === 'book') {
       await Promise.all([
         loadSchedule(state.selectedDate || state.profile?.serverDate),
         loadWeather(),
+      ]);
+    } else if (state.tab === 'profile') {
+      await Promise.all([
+        loadSchedule(state.selectedDate || state.profile?.serverDate),
+        loadFitpProfile({ forceRefresh: true }),
       ]);
     } else if (state.tab === 'mine') {
       await loadReports(state.profile?.name);
     } else if (state.tab === 'reports') {
       await loadReports(state.reportPlayer || state.profile?.name);
     }
-    showToast('Prenotazioni aggiornate in tempo reale');
+    showToast('Dati aggiornati in tempo reale');
   }
 
   if ($('refreshNowBtn')) {
