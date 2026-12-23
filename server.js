@@ -1021,6 +1021,45 @@ async function handleApi(req, res, parsedUrl) {
     }
   }
 
+  if (req.method === 'POST' && parsedUrl.pathname === '/api/scores/sync') {
+    const body = await readBody();
+    const incoming = body && typeof body.scores === 'object' && !Array.isArray(body.scores) ? body.scores : {};
+    try {
+      const scores = readUserScores(session.username);
+      let restoredCount = 0;
+      for (const [key, item] of Object.entries(incoming)) {
+        if (!MATCH_KEY_RE.test(key) || !item || typeof item !== 'object') continue;
+        const score = String(item.score || '').trim().slice(0, 60);
+        const notes = String(item.notes || '').trim().slice(0, 500);
+        const outcome = String(item.outcome || '').trim();
+        if (!VALID_OUTCOMES.has(outcome)) continue;
+        if (!score && !notes && !outcome) continue;
+        const incTs = String(item.updatedAt || '');
+        const cur = scores[key];
+        if (!cur || (incTs && (!cur.updatedAt || incTs > cur.updatedAt))) {
+          scores[key] = {
+            score,
+            outcome,
+            notes,
+            updatedAt: incTs || new Date().toISOString(),
+          };
+          restoredCount += 1;
+        }
+      }
+      if (restoredCount > 0) {
+        writeUserScores(session.username, scores);
+      }
+      return sendJson(200, {
+        ok: true,
+        scores,
+        restoredCount,
+        persistentStorage: IS_PERSISTENT_VOLUME,
+      });
+    } catch (err) {
+      return sendJson(500, { ok: false, error: `Errore sincronizzazione punteggi: ${err.message}` });
+    }
+  }
+
   // FITP Ranking & Imperia/Savona Tournaments
   if (req.method === 'GET' && parsedUrl.pathname === '/api/fitp/profile') {
     const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
@@ -1201,7 +1240,12 @@ const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
   if (parsedUrl.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, service: 'ct-imperia-mobile', persistentStorage: IS_PERSISTENT_VOLUME }));
+    res.end(JSON.stringify({
+      ok: true,
+      service: 'ct-imperia-mobile',
+      persistentStorage: IS_PERSISTENT_VOLUME,
+      volumeEnv: Boolean(process.env.RAILWAY_VOLUME_MOUNT_PATH),
+    }));
     return;
   }
   if (req.method === 'GET' && parsedUrl.pathname === '/api/weather') {

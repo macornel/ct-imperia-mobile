@@ -269,12 +269,70 @@
     return state.members;
   }
 
+  function localScoresKey(username) {
+    return `ct_scores_v1_${String(username || '').toLowerCase().trim()}`;
+  }
+
+  function readLocalScores(username) {
+    if (!username) return {};
+    try {
+      const raw = JSON.parse(localStorage.getItem(localScoresKey(username)) || '{}');
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function writeLocalScores(username, scoresObj) {
+    if (!username) return;
+    try {
+      localStorage.setItem(localScoresKey(username), JSON.stringify(scoresObj || {}));
+    } catch (_) {}
+  }
+
+  async function syncScoresWithServer(serverScores) {
+    const username = state.profile?.username;
+    const srv = serverScores && typeof serverScores === 'object' ? serverScores : {};
+    if (!username) {
+      state.scores = srv;
+      return;
+    }
+    const local = readLocalScores(username);
+    const localEntries = Object.entries(local);
+    let needsUpload = false;
+    for (const [k, v] of localEntries) {
+      const sv = srv[k];
+      if (!sv || (v && v.updatedAt && (!sv.updatedAt || v.updatedAt > sv.updatedAt))) {
+        needsUpload = true;
+        break;
+      }
+    }
+    if (needsUpload && state.token) {
+      try {
+        const res = await api('/api/scores/sync', {
+          method: 'POST',
+          body: JSON.stringify({ scores: local }),
+        });
+        state.scores = res.scores || srv;
+        state.persistentStorage = Boolean(res.persistentStorage);
+        writeLocalScores(username, state.scores);
+        return;
+      } catch (_) {
+        // Fallback: keep merged copy locally so nothing is lost on screen
+        state.scores = { ...local, ...srv };
+        return;
+      }
+    }
+    state.scores = srv;
+    writeLocalScores(username, state.scores);
+  }
+
   async function loadScores() {
     if (!state.token) return;
     try {
       const data = await api('/api/scores');
-      state.scores = data.scores || {};
       state.persistentStorage = Boolean(data.persistentStorage);
+      await syncScoresWithServer(data.scores || {});
     } catch (_) {}
   }
 
@@ -908,6 +966,8 @@
           body: JSON.stringify({ key, score, outcome, notes }),
         });
         state.scores = resp.scores || state.scores;
+        state.persistentStorage = Boolean(resp.persistentStorage);
+        writeLocalScores(state.profile?.username, state.scores);
         closeSheet();
         render();
         showToast(score || notes || outcome ? 'Punteggio salvato!' : 'Punteggio rimosso.');
@@ -925,6 +985,8 @@
         try {
           const resp = await api(`/api/scores?key=${encodeURIComponent(key)}`, { method: 'DELETE' });
           state.scores = resp.scores || {};
+          state.persistentStorage = Boolean(resp.persistentStorage);
+          writeLocalScores(state.profile?.username, state.scores);
           closeSheet();
           render();
           showToast('Punteggio eliminato.');
@@ -1753,8 +1815,17 @@
       ${fitpToursCardHtml}
 
       <div class="card" style="margin-bottom:12px;">
-        <div class="section-title"><span>Cambio Profilo & Sessione</span></div>
-        <p style="font-size:13px; color:var(--ink-muted); margin:0 0 12px;">Disconnettiti per accedere con le credenziali di un altro socio su ctimperia.it.</p>
+        <div class="section-title" style="flex-wrap:wrap; gap:6px;">
+          <span>Cambio Profilo & Sessione</span>
+          <span class="badge ${state.persistentStorage ? 'badge-free' : 'badge-amber'}">
+            ${state.persistentStorage ? 'Volume persistente attivo' : 'Backup locale su dispositivo'}
+          </span>
+        </div>
+        <p style="font-size:13px; color:var(--ink-muted); margin:0 0 12px;">
+          ${state.persistentStorage
+            ? 'I tuoi punteggi sono salvati sul volume persistente del server e copiati sul dispositivo.'
+            : 'Volume Railway non ancora montato sul servizio: i tuoi punteggi restano al sicuro nel backup automatico su questo dispositivo e si risincronizzano automaticamente ad ogni accesso.'}
+        </p>
         <div style="display:flex; gap:8px;">
           <button id="switchProfileBtn" class="btn btn-primary" style="flex:1;">Cambia profilo (Login)</button>
           <button id="logoutBtn" class="btn btn-ghost" style="color:var(--danger);">Esci</button>
@@ -2067,8 +2138,8 @@
       state.reportPlayer = data.profile.name;
       state.selectedDate = data.profile.serverDate;
       state.schedule = data.todaySchedule || [];
-      state.scores = data.scores || {};
       state.persistentStorage = Boolean(data.persistentStorage);
+      await syncScoresWithServer(data.scores || {});
       markUpdated(data.updatedAt);
       sessionStorage.setItem('ct_token', data.token);
       saveRecentAccount(username, data.profile.name);
